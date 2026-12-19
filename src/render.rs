@@ -501,7 +501,7 @@ impl SceneState {
 
     pub fn tick_palette(&mut self, config: &AppConfig) {
         let dt = 1.0 / config.fps.clamp(4, 15) as f32;
-        self.palette.tick(dt, config.cycle_speed);
+        self.palette.tick(dt, config.cycle_speed, config.blend_shift);
     }
 
     /// Converts the entire 8-bit indexed framebuffer into a packed XRGB8888 (`u32`) buffer.

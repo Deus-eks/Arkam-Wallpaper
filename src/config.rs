@@ -76,6 +76,7 @@ pub struct AppConfig {
     pub custom_bg_path: Option<String>,
     pub fps: u32,
     pub cycle_speed: f32,
+    pub blend_shift: bool,
     pub paused: bool,
     pub monitor_index: usize,
     pub show_ticker: bool,
@@ -100,6 +101,7 @@ impl Default for AppConfig {
             custom_bg_path: None,
             fps: 10,
             cycle_speed: 1.0,
+            blend_shift: true,
             paused: false,
             monitor_index: 0,
             show_ticker: true,
@@ -207,6 +209,9 @@ impl AppConfig {
         if let Some(f) = v.get("cycle_speed").and_then(|x| x.as_f64()) {
             cfg.cycle_speed = f as f32;
         }
+        if let Some(b) = v.get("blend_shift").and_then(|x| x.as_bool()) {
+            cfg.blend_shift = b;
+        }
         if let Some(b) = v.get("paused").and_then(|x| x.as_bool()) {
             cfg.paused = b;
         }
@@ -274,6 +279,7 @@ impl AppConfig {
             "custom_bg_path": clean.custom_bg_path,
             "fps": clean.fps,
             "cycle_speed": clean.cycle_speed,
+            "blend_shift": clean.blend_shift,
             "paused": clean.paused,
             "monitor_index": clean.monitor_index,
             "show_ticker": clean.show_ticker,

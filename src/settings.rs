@@ -51,6 +51,7 @@ const ID_FPS_COMBO: isize = 105;
 const ID_SPEED_COMBO: isize = 106;
 const ID_MONITOR_COMBO: isize = 107;
 const ID_PAUSE_CHECK: isize = 108;
+const ID_BLEND_CHECK: isize = 109;
 
 const ID_SHOW_TICKER: isize = 201;
 const ID_TICKER_SCALE: isize = 202;
@@ -254,6 +255,7 @@ impl SettingsState {
             send_child_msg(self.hwnd, ID_MONITOR_COMBO, CB_SETCURSEL, WPARAM(mon_idx), LPARAM(0));
 
             set_checkbox(self.hwnd, ID_PAUSE_CHECK, self.draft.paused);
+            set_checkbox(self.hwnd, ID_BLEND_CHECK, self.draft.blend_shift);
             set_checkbox(self.hwnd, ID_SHOW_TICKER, self.draft.show_ticker);
             set_checkbox(self.hwnd, ID_SHOW_MEDIA, self.draft.show_media);
             set_checkbox(self.hwnd, ID_SHOW_ART, self.draft.show_album_art);
@@ -566,7 +568,8 @@ fn build_controls(
         }
     }
 
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("Pause animation (0% idle CPU battery saver)"), chk_style, none_ex, s(28), s(124), s(360), s(22), ID_PAUSE_CHECK, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("Pause animation (0% idle CPU)"), chk_style, none_ex, s(28), s(124), s(260), s(22), ID_PAUSE_CHECK, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("BlendShift (smooth blend)"), chk_style, none_ex, s(300), s(124), s(230), s(22), ID_BLEND_CHECK, font);
 
     // Group 2: Pane Layout (Interactive Drag Preview)
     add_control(hwnd, hinstance, w!("BUTTON"), w!("Pane Layout (Drag boxes to reposition live)"), group_style, none_ex, s(14), s(168), s(532), s(252), 0, font);
@@ -816,6 +819,15 @@ unsafe extern "system" fn settings_wnd_proc(
                             "Animation paused (0% idle CPU)."
                         } else {
                             "Animation resumed."
+                        });
+                    }
+                    (ID_BLEND_CHECK, BN_CLICKED_CODE) => {
+                        state.draft.blend_shift = get_checkbox(hwnd, ID_BLEND_CHECK);
+                        state.commit(FLAG_REFRESH_TIMER);
+                        state.set_status(if state.draft.blend_shift {
+                            "Cycle mode: Blend (smooth BlendShift)."
+                        } else {
+                            "Cycle mode: Standard (crisp retro steps)."
                         });
                     }
                     (ID_SHOW_TICKER, BN_CLICKED_CODE) => {

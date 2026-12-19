@@ -148,7 +148,7 @@ impl PaletteEngine {
         }
 
         engine.init_ui_palette();
-        engine.apply_phase();
+        engine.apply_phase(true);
         engine
     }
 
@@ -434,16 +434,16 @@ impl PaletteEngine {
         }
     }
 
-    pub fn tick(&mut self, dt_secs: f32, speed: f32) {
+    pub fn tick(&mut self, dt_secs: f32, speed: f32, blend_shift: bool) {
         let step = (dt_secs * speed).clamp(0.0, 2.0);
         self.time += step;
         if self.time > 100_000.0 {
             self.time = self.time.rem_euclid(10_000.0);
         }
-        self.apply_phase();
+        self.apply_phase(blend_shift);
     }
 
-    fn apply_phase(&mut self) {
+    fn apply_phase(&mut self, blend_shift: bool) {
         let t = self.time;
 
         if self.preset == ScenePreset::CustomImage {
@@ -454,25 +454,49 @@ impl PaletteEngine {
                     self.colors[i] = self.base_custom[i].scale(breath).to_quad();
                 }
             } else {
-                // Authentic Mark Ferrari Canvas Cycle per-range palette rotation.
-                for i in 0..240 {
-                    self.colors[i] = self.base_custom[i].to_quad();
-                }
+                // Ported directly from jhuckaby/canvascycle palette.js (BlendShift + reverse 0..=5).
+                let mut work = [Rgb::new(0, 0, 0); 240];
+                work.copy_from_slice(&self.base_custom);
+                let time_ms = t * 1000.0;
+
                 for cyc in &self.custom_cycles {
                     if cyc.high <= cyc.low || cyc.high >= 240 || cyc.rate <= 0.0 {
                         continue;
                     }
                     let size = (cyc.high - cyc.low + 1) as f32;
-                    let raw_shift = (t * cyc.rate).rem_euclid(size);
-                    let dir = if cyc.reverse == 2 { -1.0 } else { 1.0 };
-                    for offset in 0..(cyc.high - cyc.low + 1) {
-                        let s = (offset as f32 - dir * raw_shift).rem_euclid(size);
-                        let i0 = cyc.low + (s.floor() as usize % (cyc.high - cyc.low + 1));
-                        let i1 = cyc.low + ((s.floor() as usize + 1) % (cyc.high - cyc.low + 1));
-                        let frac = s - s.floor();
-                        self.colors[cyc.low + offset] =
-                            self.base_custom[i0].lerp(self.base_custom[i1], frac).to_quad();
+                    let cycle_rate = cyc.rate / 280.0;
+                    let raw = (time_ms / (1000.0 / cycle_rate)).max(0.0);
+                    let amount = match cyc.reverse {
+                        3 => {
+                            let m = dfloat_mod(raw, size * 2.0);
+                            if m >= size { size * 2.0 - m } else { m }
+                        }
+                        4 => {
+                            let m = dfloat_mod(raw, size);
+                            ((m * std::f32::consts::TAU / size).sin() + 1.0) * (size * 0.25)
+                        }
+                        5 => {
+                            let m = dfloat_mod(raw, size);
+                            ((m * std::f32::consts::TAU / size).sin() + 1.0) * (size * 0.5)
+                        }
+                        _ => dfloat_mod(raw, size),
+                    };
+
+                    if cyc.reverse == 2 {
+                        reverse_colors(&mut work, cyc.low, cyc.high);
                     }
+                    if blend_shift {
+                        blend_shift_colors(&mut work, cyc.low, cyc.high, amount);
+                    } else {
+                        shift_colors(&mut work, cyc.low, cyc.high, amount);
+                    }
+                    if cyc.reverse == 2 {
+                        reverse_colors(&mut work, cyc.low, cyc.high);
+                    }
+                }
+
+                for i in 0..240 {
+                    self.colors[i] = work[i].to_quad();
                 }
             }
             return;
@@ -496,15 +520,7 @@ impl PaletteEngine {
         }
 
         // Clouds (32..64)
-        let cloud_offset = (t * 1.4).rem_euclid(32.0);
-        for i in 0..32 {
-            let s = (i as f32 - cloud_offset).rem_euclid(32.0);
-            let i0 = s.floor() as usize % 32;
-            let i1 = (i0 + 1) % 32;
-            self.colors[32 + i] = self.base_clouds[i0]
-                .lerp(self.base_clouds[i1], s - s.floor())
-                .to_quad();
-        }
+        apply_procedural_cycle(&mut self.colors, 32, &self.base_clouds, t * 1.4, false, blend_shift);
 
         // Aurora / upper atmosphere (64..96)
         let aurora_speed = if self.preset == ScenePreset::AuroraFjord {
@@ -512,26 +528,10 @@ impl PaletteEngine {
         } else {
             1.9
         };
-        let aurora_offset = (t * aurora_speed).rem_euclid(32.0);
-        for i in 0..32 {
-            let s = (i as f32 + aurora_offset).rem_euclid(32.0);
-            let i0 = s.floor() as usize % 32;
-            let i1 = (i0 + 1) % 32;
-            self.colors[64 + i] = self.base_aurora[i0]
-                .lerp(self.base_aurora[i1], s - s.floor())
-                .to_quad();
-        }
+        apply_procedural_cycle(&mut self.colors, 64, &self.base_aurora, t * aurora_speed, true, blend_shift);
 
         // Stars (96..128)
-        let star_offset = (t * 3.1).rem_euclid(32.0);
-        for i in 0..32 {
-            let s = (i as f32 + star_offset).rem_euclid(32.0);
-            let i0 = s.floor() as usize % 32;
-            let i1 = (i0 + 1) % 32;
-            self.colors[96 + i] = self.base_stars[i0]
-                .lerp(self.base_stars[i1], s - s.floor())
-                .to_quad();
-        }
+        apply_procedural_cycle(&mut self.colors, 96, &self.base_stars, t * 3.1, true, blend_shift);
 
         // Flowing water / rain ripples (128..192)
         let water_speed = if self.preset == ScenePreset::RainyNeon {
@@ -539,25 +539,18 @@ impl PaletteEngine {
         } else {
             5.2
         };
-        let water_offset = (t * water_speed).rem_euclid(64.0);
-        for i in 0..64 {
-            let s = (i as f32 - water_offset).rem_euclid(64.0);
-            let i0 = s.floor() as usize % 64;
-            let i1 = (i0 + 1) % 64;
-            self.colors[128 + i] = self.base_water[i0]
-                .lerp(self.base_water[i1], s - s.floor())
-                .to_quad();
-        }
+        apply_procedural_cycle(&mut self.colors, 128, &self.base_water, t * water_speed, false, blend_shift);
 
         // Sun / moon / neon reflection shimmer (192..224)
-        let sun_offset = (t * 3.6).rem_euclid(32.0);
         let sun_pulse = 0.94 + 0.06 * (t * 0.8).sin();
+        let mut sun_work = self.base_sun;
+        if blend_shift {
+            blend_shift_colors(&mut sun_work, 0, 31, (t * 3.6).rem_euclid(32.0));
+        } else {
+            shift_colors(&mut sun_work, 0, 31, (t * 3.6).rem_euclid(32.0));
+        }
         for i in 0..32 {
-            let s = (i as f32 - sun_offset).rem_euclid(32.0);
-            let i0 = s.floor() as usize % 32;
-            let i1 = (i0 + 1) % 32;
-            let c = self.base_sun[i0].lerp(self.base_sun[i1], s - s.floor());
-            self.colors[192 + i] = c.scale(sun_pulse).to_quad();
+            self.colors[192 + i] = sun_work[i].scale(sun_pulse).to_quad();
         }
 
         // Ridge breathing (224..240)
@@ -587,6 +580,80 @@ pub struct CycleRange {
     pub high: usize,
     pub rate: f32,
     pub reverse: i32,
+}
+
+const BLEND_PRECISION: f32 = 100.0;
+
+#[inline]
+fn dfloat_mod(a: f32, b: f32) -> f32 {
+    let ai = (a * BLEND_PRECISION).floor() as i64;
+    let bi = (b * BLEND_PRECISION).floor().max(1.0) as i64;
+    (ai.rem_euclid(bi)) as f32 / BLEND_PRECISION
+}
+
+fn reverse_colors(colors: &mut [Rgb], low: usize, high: usize) {
+    let count = high - low + 1;
+    for i in 0..(count / 2) {
+        colors.swap(low + i, high - i);
+    }
+}
+
+fn shift_colors(colors: &mut [Rgb], low: usize, high: usize, amount: f32) {
+    let steps = amount.floor().max(0.0) as usize;
+    let len = high - low + 1;
+    if len <= 1 || steps == 0 {
+        return;
+    }
+    let k = steps % len;
+    for _ in 0..k {
+        let temp = colors[high];
+        for j in (low..high).rev() {
+            colors[j + 1] = colors[j];
+        }
+        colors[low] = temp;
+    }
+}
+
+/// BlendShift algorithm ported from jhuckaby/canvascycle `palette.js`:
+/// shifts by `floor(amount)`, then cross-fades each entry toward its neighbor
+/// by the fractional sub-step using `BLEND_PRECISION`.
+fn blend_shift_colors(colors: &mut [Rgb], low: usize, high: usize, amount: f32) {
+    if high <= low {
+        return;
+    }
+    shift_colors(colors, low, high, amount);
+    let frac = ((amount - amount.floor()) * BLEND_PRECISION).floor() / BLEND_PRECISION;
+    let temp = colors[high];
+    for j in (low..high).rev() {
+        colors[j + 1] = colors[j + 1].lerp(colors[j], frac);
+    }
+    colors[low] = colors[low].lerp(temp, frac);
+}
+
+fn apply_procedural_cycle<const N: usize>(
+    dst: &mut [RgbQuad; 256],
+    dst_offset: usize,
+    src: &[Rgb; N],
+    amount: f32,
+    reverse: bool,
+    blend_shift: bool,
+) {
+    let mut work = *src;
+    let amt = amount.rem_euclid(N as f32);
+    if reverse {
+        reverse_colors(&mut work, 0, N - 1);
+    }
+    if blend_shift {
+        blend_shift_colors(&mut work, 0, N - 1, amt);
+    } else {
+        shift_colors(&mut work, 0, N - 1, amt);
+    }
+    if reverse {
+        reverse_colors(&mut work, 0, N - 1);
+    }
+    for i in 0..N {
+        dst[dst_offset + i] = work[i].to_quad();
+    }
 }
 
 pub struct CustomPaletteData {
@@ -758,12 +825,11 @@ fn load_canvas_cycle_json(
             let rate_raw = c.get("rate").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
             let reverse = c.get("reverse").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
             if rate_raw > 0.0 && high > low && high < 240 {
-                // Canvas Cycle rate: ~280 units corresponds to 1 color step per ~100ms
-                let steps_per_sec = (rate_raw / 28.0).clamp(0.2, 24.0);
+                // Store raw Canvas Cycle rate directly (divided by 280.0 in apply_phase).
                 cycles.push(CycleRange {
                     low,
                     high,
-                    rate: steps_per_sec,
+                    rate: rate_raw.clamp(1.0, 20_000.0),
                     reverse,
                 });
             }
