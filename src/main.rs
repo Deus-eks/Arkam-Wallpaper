@@ -1,0 +1,79 @@
+mod config;
+mod font;
+mod media;
+mod palette;
+mod settings;
+mod ticker;
+mod wallpaper;
+
+use config::{AppConfig, ScenePreset, parse_symbols, sanitize_url};
+
+fn main() {
+    let mut windowed = false;
+    let mut open_settings = false;
+    let mut config = AppConfig::load();
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--windowed" => windowed = true,
+            "--settings" => open_settings = true,
+            "--monitor" => {
+                if let Some(val) = args.next()
+                    && let Ok(n) = val.parse::<usize>()
+                {
+                    config.monitor_index = n;
+                }
+            }
+            "--scene" => {
+                if let Some(val) = args.next() {
+                    config.scene = ScenePreset::from_str_lossy(&val);
+                }
+            }
+            "--image" => {
+                if let Some(val) = args.next() {
+                    config.custom_bg_path = Some(val);
+                    config.scene = ScenePreset::CustomImage;
+                }
+            }
+            "--fps" => {
+                if let Some(val) = args.next()
+                    && let Ok(fps) = val.parse::<u32>()
+                {
+                    config.fps = fps;
+                }
+            }
+            "--ticker-url" => {
+                if let Some(url) = args.next() {
+                    config.ticker_url = sanitize_url(&url);
+                }
+            }
+            "--ticker-interval" => {
+                if let Some(val) = args.next()
+                    && let Ok(secs) = val.parse::<u64>()
+                {
+                    config.ticker_interval_secs = secs;
+                }
+            }
+            "--symbols" => {
+                if let Some(val) = args.next() {
+                    config.ticker_symbols = parse_symbols(&val);
+                }
+            }
+            "--help" | "-h" => {
+                println!(
+                    "live_wallpaper [--windowed] [--settings] [--monitor N] [--scene dusk_lake|aurora_fjord|sunset_mesa|rainy_neon] [--image PATH] [--fps 4..15] [--ticker-url URL] [--ticker-interval SECS] [--symbols BTC,ETH,NIFTY]"
+                );
+                return;
+            }
+            other => {
+                eprintln!("Unknown argument: {other}");
+            }
+        }
+    }
+
+    if let Err(err) = wallpaper::run(windowed, open_settings, config) {
+        eprintln!("Error: {err}");
+        std::process::exit(1);
+    }
+}
