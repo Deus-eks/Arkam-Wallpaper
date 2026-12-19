@@ -2,9 +2,14 @@ mod config;
 mod font;
 mod media;
 mod palette;
+mod render;
+#[cfg(windows)]
 mod settings;
 mod ticker;
+#[cfg(windows)]
 mod wallpaper;
+#[cfg(not(windows))]
+mod wayland;
 
 use config::{AppConfig, ScenePreset, parse_symbols, sanitize_url};
 
@@ -72,7 +77,12 @@ fn main() {
         }
     }
 
-    if let Err(err) = wallpaper::run(windowed, open_settings, config) {
+    #[cfg(windows)]
+    let res = wallpaper::run(windowed, open_settings, config);
+    #[cfg(not(windows))]
+    let res = wayland::run(windowed, open_settings, config);
+
+    if let Err(err) = res {
         eprintln!("Error: {err}");
         std::process::exit(1);
     }

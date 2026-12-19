@@ -5,8 +5,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::config::{AppConfig, sanitize_url};
 
@@ -88,8 +86,7 @@ pub fn spawn_ticker(
     config: TickerConfig,
     shared: Arc<Mutex<TickerSnapshot>>,
     active_gen: Arc<AtomicU64>,
-    hwnd_raw: isize,
-    notify_msg: u32,
+    notify: impl Fn() + Send + 'static,
 ) -> TickerHandle {
     let my_gen = active_gen.fetch_add(1, Ordering::AcqRel) + 1;
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
@@ -147,14 +144,7 @@ pub fn spawn_ticker(
                 if let Ok(mut guard) = shared.lock() {
                     *guard = snapshot;
                 }
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(hwnd_raw as *mut core::ffi::c_void)),
-                        notify_msg,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
+                notify();
 
                 tick_count = tick_count.wrapping_add(1);
                 match stop_rx.recv_timeout(config.poll_interval) {
@@ -282,6 +272,7 @@ fn fetch_quotes(agent: &ureq::Agent, url: &str, symbols: &[String]) -> Result<Ve
     Ok(out)
 }
 
+#[cfg(windows)]
 fn local_hhmm() -> String {
     #[repr(C)]
     #[derive(Default)]
@@ -305,12 +296,36 @@ fn local_hhmm() -> String {
     if st.w_year > 0 {
         format!("{:02}:{:02}", st.w_hour, st.w_minute)
     } else {
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let h = (secs / 3600) % 24;
-        let m = (secs / 60) % 60;
-        format!("{:02}:{:02}", h, m)
+        utc_hhmm()
     }
+}
+
+#[cfg(unix)]
+fn local_hhmm() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as libc::time_t)
+        .unwrap_or(0);
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&now, &mut tm).is_null() };
+    if ok {
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    } else {
+        utc_hhmm()
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn local_hhmm() -> String {
+    utc_hhmm()
+}
+
+fn utc_hhmm() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let h = (secs / 3600) % 24;
+    let m = (secs / 60) % 60;
+    format!("{:02}:{:02}", h, m)
 }

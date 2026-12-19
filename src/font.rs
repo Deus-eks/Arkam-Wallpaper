@@ -244,6 +244,7 @@ impl<'a> Canvas<'a> {
     /// Renders any Unicode script (Cyrillic, Greek, accented Latin, CJK, symbols, etc.)
     /// via pure-CPU Win32 GDI onto a tiny temporary DIB, stamping lit pixels onto the
     /// 8-bit indexed framebuffer using reserved UI palette index `color`.
+    #[cfg(windows)]
     fn draw_text_gdi(&mut self, x: i32, y: i32, text: &str, color: u8, scale: i32) {
         use windows::Win32::Foundation::{COLORREF, SIZE};
         use windows::Win32::Graphics::Gdi::{
@@ -344,6 +345,17 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    #[cfg(not(windows))]
+    fn draw_text_gdi(&mut self, x: i32, y: i32, text: &str, color: u8, scale: i32) {
+        let s = scale.max(1);
+        let step = (FONT_W as i32 + 1) * s;
+        let mut cx = x;
+        for ch in text.chars() {
+            self.draw_char(cx, y, map_unicode_fallback(ch), color, s);
+            cx += step;
+        }
+    }
+
     pub fn draw_text_right(&mut self, right_x: i32, y: i32, text: &str, color: u8, scale: i32) {
         let w = Self::measure_text(text, scale);
         self.draw_text(right_x - w, y, text, color, scale);
@@ -403,6 +415,7 @@ pub const fn font_height(scale: i32) -> i32 {
     FONT_H as i32 * if scale < 1 { 1 } else { scale }
 }
 
+#[cfg(windows)]
 fn measure_text_gdi(text: &str, scale: i32) -> i32 {
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::{
@@ -451,5 +464,45 @@ fn measure_text_gdi(text: &str, scale: i32) -> i32 {
         }
         let _ = DeleteDC(hdc);
         sz.cx.max(0)
+    }
+}
+
+#[cfg(not(windows))]
+fn measure_text_gdi(text: &str, scale: i32) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let len = text.chars().count() as i32;
+    let s = scale.max(1);
+    len * ((FONT_W as i32 + 1) * s) - s
+}
+
+#[cfg(not(windows))]
+fn map_unicode_fallback(ch: char) -> char {
+    match ch {
+        '\u{2018}' | '\u{2019}' | '\u{2032}' => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{2033}' => '"',
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        '\u{2022}' | '\u{00B7}' => '.',
+        '\u{00D7}' => 'x',
+        '\u{00A0}' => ' ',
+        '\u{00C0}'..='\u{00C5}' => 'A',
+        '\u{00C7}' => 'C',
+        '\u{00C8}'..='\u{00CB}' => 'E',
+        '\u{00CC}'..='\u{00CF}' => 'I',
+        '\u{00D1}' => 'N',
+        '\u{00D2}'..='\u{00D6}' | '\u{00D8}' => 'O',
+        '\u{00D9}'..='\u{00DC}' => 'U',
+        '\u{00DD}' => 'Y',
+        '\u{00E0}'..='\u{00E5}' => 'a',
+        '\u{00E7}' => 'c',
+        '\u{00E8}'..='\u{00EB}' => 'e',
+        '\u{00EC}'..='\u{00EF}' => 'i',
+        '\u{00F1}' => 'n',
+        '\u{00F2}'..='\u{00F6}' | '\u{00F8}' => 'o',
+        '\u{00F9}'..='\u{00FC}' => 'u',
+        '\u{00FD}' | '\u{00FF}' => 'y',
+        c if c.is_ascii() => c,
+        _ => '?',
     }
 }

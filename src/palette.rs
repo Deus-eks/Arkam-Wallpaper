@@ -1,17 +1,25 @@
 use std::path::Path;
 
-use windows::Win32::Graphics::Gdi::RGBQUAD;
-use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
-    WICDecodeMetadataCacheOnDemand,
-};
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-};
-use windows::core::HSTRING;
-
 use crate::config::ScenePreset;
+
+/// Platform-independent 32-bit BGRA color entry whose memory layout matches
+/// both Win32 `RGBQUAD` and little-endian Wayland `wl_shm::Format::Xrgb8888`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RgbQuad {
+    pub b: u8,
+    pub g: u8,
+    pub r: u8,
+    pub reserved: u8,
+}
+
+impl RgbQuad {
+    #[inline]
+    #[allow(dead_code)]
+    pub const fn to_xrgb8888(self) -> u32 {
+        ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
+    }
+}
 
 pub mod idx {
     pub const PANEL_BG: u8 = 240;
@@ -54,12 +62,12 @@ impl Rgb {
         Self(self.0 * k, self.1 * k, self.2 * k)
     }
 
-    fn to_quad(self) -> RGBQUAD {
-        RGBQUAD {
-            rgbRed: self.0.clamp(0.0, 255.0) as u8,
-            rgbGreen: self.1.clamp(0.0, 255.0) as u8,
-            rgbBlue: self.2.clamp(0.0, 255.0) as u8,
-            rgbReserved: 0,
+    fn to_quad(self) -> RgbQuad {
+        RgbQuad {
+            b: self.2.clamp(0.0, 255.0) as u8,
+            g: self.1.clamp(0.0, 255.0) as u8,
+            r: self.0.clamp(0.0, 255.0) as u8,
+            reserved: 0,
         }
     }
 }
@@ -91,7 +99,7 @@ fn sample_loop(stops: &[Rgb], t: f32) -> Rgb {
 }
 
 pub struct PaletteEngine {
-    pub colors: [RGBQUAD; 256],
+    pub colors: [RgbQuad; 256],
     preset: ScenePreset,
     base_sky: [Rgb; 32],
     base_clouds: [Rgb; 32],
@@ -108,7 +116,7 @@ pub struct PaletteEngine {
 impl PaletteEngine {
     pub fn new(preset: ScenePreset, custom_data: Option<CustomPaletteData>) -> Self {
         let mut engine = Self {
-            colors: [RGBQUAD::default(); 256],
+            colors: [RgbQuad::default(); 256],
             preset,
             base_sky: [Rgb::new(0, 0, 0); 32],
             base_clouds: [Rgb::new(0, 0, 0); 32],
@@ -777,7 +785,56 @@ fn load_and_quantize_image(
         return Err("Custom image file does not exist".into());
     }
 
-    let rgba = unsafe {
+    let rgba = decode_cover_fit_rgba(path, out_w, out_h)?;
+
+    // Build 6x8x5 = 240 color uniform perceptual cube palette.
+    let mut pal = [RgbQuadRaw { r: 0, g: 0, b: 0 }; 240];
+    for r in 0..6 {
+        for g in 0..8 {
+            for b in 0..5 {
+                let i = (r * 8 + g) * 5 + b;
+                pal[i] = RgbQuadRaw {
+                    r: (r * 255 / 5) as u8,
+                    g: (g * 255 / 7) as u8,
+                    b: (b * 255 / 4) as u8,
+                };
+            }
+        }
+    }
+
+    let mut out = vec![0u8; stride * out_h];
+    for y in 0..out_h {
+        let dst_row = y * stride;
+        let src_row = y * out_w * 4;
+        for x in 0..out_w {
+            let d = bayer(x, y) - 0.5;
+            let p = src_row + x * 4;
+            let rf = rgba[p] as f32 / 255.0 * 5.0 + d * 0.9;
+            let gf = rgba[p + 1] as f32 / 255.0 * 7.0 + d * 0.9;
+            let bf = rgba[p + 2] as f32 / 255.0 * 4.0 + d * 0.9;
+            let ri = rf.round().clamp(0.0, 5.0) as usize;
+            let gi = gf.round().clamp(0.0, 7.0) as usize;
+            let bi = bf.round().clamp(0.0, 4.0) as usize;
+            out[dst_row + x] = ((ri * 8 + gi) * 5 + bi) as u8;
+        }
+    }
+
+    Ok((out, pal))
+}
+
+#[cfg(windows)]
+fn decode_cover_fit_rgba(path: &str, out_w: usize, out_h: usize) -> Result<Vec<u8>, String> {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+        WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    };
+    use windows::core::HSTRING;
+
+    unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
@@ -846,42 +903,19 @@ fn load_and_quantize_image(
         converter
             .CopyPixels(&rect, rgba_stride, &mut pixels)
             .map_err(|e| format!("WIC CopyPixels failed: {e}"))?;
-        pixels
-    };
-
-    // Build 6x8x5 = 240 color uniform perceptual cube palette.
-    let mut pal = [RgbQuadRaw { r: 0, g: 0, b: 0 }; 240];
-    for r in 0..6 {
-        for g in 0..8 {
-            for b in 0..5 {
-                let i = (r * 8 + g) * 5 + b;
-                pal[i] = RgbQuadRaw {
-                    r: (r * 255 / 5) as u8,
-                    g: (g * 255 / 7) as u8,
-                    b: (b * 255 / 4) as u8,
-                };
-            }
-        }
+        Ok(pixels)
     }
+}
 
-    let mut out = vec![0u8; stride * out_h];
-    for y in 0..out_h {
-        let dst_row = y * stride;
-        let src_row = y * out_w * 4;
-        for x in 0..out_w {
-            let d = bayer(x, y) - 0.5;
-            let p = src_row + x * 4;
-            let rf = rgba[p] as f32 / 255.0 * 5.0 + d * 0.9;
-            let gf = rgba[p + 1] as f32 / 255.0 * 7.0 + d * 0.9;
-            let bf = rgba[p + 2] as f32 / 255.0 * 4.0 + d * 0.9;
-            let ri = rf.round().clamp(0.0, 5.0) as usize;
-            let gi = gf.round().clamp(0.0, 7.0) as usize;
-            let bi = bf.round().clamp(0.0, 4.0) as usize;
-            out[dst_row + x] = ((ri * 8 + gi) * 5 + bi) as u8;
-        }
-    }
-
-    Ok((out, pal))
+#[cfg(not(windows))]
+fn decode_cover_fit_rgba(path: &str, out_w: usize, out_h: usize) -> Result<Vec<u8>, String> {
+    let img = image::open(path).map_err(|e| format!("Could not decode image: {e}"))?;
+    let resized = img.resize_to_fill(
+        out_w as u32,
+        out_h as u32,
+        image::imageops::FilterType::Lanczos3,
+    );
+    Ok(resized.into_rgba8().into_raw())
 }
 
 /// Generates a static 8-bit indexed Mark Ferrari scene once on startup or preset change.

@@ -7,8 +7,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DIB_RGB_COLORS, EndPaint, EnumDisplayMonitors,
     GetDC, GetMonitorInfoW, HDC, HMONITOR, InvalidateRect, MONITORINFO, PAINTSTRUCT,
-    RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW, RGBQUAD, RedrawWindow, ReleaseDC,
-    ScreenToClient, SetDIBitsToDevice,
+    RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ReleaseDC, ScreenToClient,
+    SetDIBitsToDevice,
 };
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -39,9 +39,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, w};
 
 use crate::config::{AppConfig, ScenePreset};
-use crate::font::{Canvas, font_height};
-use crate::media::{ART_SIZE, MediaSnapshot, PlayState, spawn_media_listener};
-use crate::palette::{PaletteEngine, build_background, idx};
+use crate::media::{MediaSnapshot, spawn_media_listener};
+use crate::palette::RgbQuad;
+use crate::render::{DirtyRect, SceneState};
 use crate::settings::{
     self, FLAG_EXIT_APP, FLAG_LAYOUT, FLAG_MONITOR, FLAG_REBUILD_BG, FLAG_REFRESH_TIMER,
     FLAG_TICKER,
@@ -67,75 +67,10 @@ const TRAY_ICON_ID: u32 = 1;
 static GLOBAL_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MSG: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct DirtyRect {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-}
-
-impl DirtyRect {
-    fn is_empty(self) -> bool {
-        self.w <= 0 || self.h <= 0
-    }
-}
-
-/// Tiny saved background patch (~35–40 KB per pane) so repositioning/hiding panes
-/// leaves zero ghost trails without duplicating the full 1920x1080 framebuffer.
-struct SavedPatch {
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-    pixels: Vec<u8>,
-}
-
-impl SavedPatch {
-    fn capture(buf: &[u8], fb_w: usize, fb_h: usize, stride: usize, r: DirtyRect) -> Option<Self> {
-        let x0 = r.x.max(0) as usize;
-        let y0 = r.y.max(0) as usize;
-        let x1 = (r.x + r.w).min(fb_w as i32).max(0) as usize;
-        let y1 = (r.y + r.h).min(fb_h as i32).max(0) as usize;
-        if x0 >= x1 || y0 >= y1 {
-            return None;
-        }
-        let w = x1 - x0;
-        let h = y1 - y0;
-        let mut pixels = Vec::with_capacity(w * h);
-        for row in y0..y1 {
-            let start = row * stride + x0;
-            pixels.extend_from_slice(&buf[start..start + w]);
-        }
-        Some(Self {
-            x: x0,
-            y: y0,
-            w,
-            h,
-            pixels,
-        })
-    }
-
-    fn restore(&self, buf: &mut [u8], stride: usize) -> DirtyRect {
-        for row in 0..self.h {
-            let dst_start = (self.y + row) * stride + self.x;
-            let src_start = row * self.w;
-            buf[dst_start..dst_start + self.w]
-                .copy_from_slice(&self.pixels[src_start..src_start + self.w]);
-        }
-        DirtyRect {
-            x: self.x as i32,
-            y: self.y as i32,
-            w: self.w as i32,
-            h: self.h as i32,
-        }
-    }
-}
-
 #[repr(C)]
 struct BitmapInfo256 {
     header: BITMAPINFOHEADER,
-    colors: [RGBQUAD; 256],
+    colors: [RgbQuad; 256],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -147,18 +82,10 @@ enum AttachMode {
 
 struct AppState {
     hwnd: HWND,
-    width: usize,
-    height: usize,
-    stride: usize,
-    framebuffer: Vec<u8>,
-    palette: PaletteEngine,
+    scene: SceneState,
     bmi: BitmapInfo256,
     config: AppConfig,
     shared_config: Arc<Mutex<AppConfig>>,
-    ticker_rect: DirtyRect,
-    media_rect: DirtyRect,
-    saved_ticker: Option<SavedPatch>,
-    saved_media: Option<SavedPatch>,
     ticker_data: Arc<Mutex<TickerSnapshot>>,
     media_data: Arc<Mutex<MediaSnapshot>>,
     ticker_gen: Arc<AtomicU64>,
@@ -180,41 +107,18 @@ impl AppState {
         media_data: Arc<Mutex<MediaSnapshot>>,
         ticker_gen: Arc<AtomicU64>,
     ) -> Self {
-        let stride = (width + 3) & !3;
-        let (framebuffer, custom_pal, _err) = build_background(
-            config.scene,
-            config.custom_bg_path.as_deref(),
-            width,
-            height,
-            stride,
-        );
-        let palette = PaletteEngine::new(config.scene, custom_pal);
-        let bmi = make_bmi(width, height, stride, palette.colors);
+        let windowed = matches!(attach, AttachMode::Windowed);
+        let t_snap = ticker_data.lock().map(|g| g.clone()).unwrap_or_default();
+        let m_snap = media_data.lock().map(|g| g.clone()).unwrap_or_default();
+        let (scene, _err) = SceneState::new(width, height, &config, windowed, &t_snap, &m_snap);
+        let bmi = make_bmi(scene.width, scene.height, scene.stride, scene.palette.colors);
 
-        let mut state = Self {
+        Self {
             hwnd,
-            width,
-            height,
-            stride,
-            framebuffer,
-            palette,
+            scene,
             bmi,
             config,
             shared_config,
-            ticker_rect: DirtyRect {
-                x: 0,
-                y: 0,
-                w: 0,
-                h: 0,
-            },
-            media_rect: DirtyRect {
-                x: 0,
-                y: 0,
-                w: 0,
-                h: 0,
-            },
-            saved_ticker: None,
-            saved_media: None,
             ticker_data,
             media_data,
             ticker_gen,
@@ -222,140 +126,29 @@ impl AppState {
             attach,
             tray_icon: None,
             timer_running: false,
-        };
-        state.redraw_all_panes();
-        state
-    }
-
-    fn effective_scale(&self, configured: i32) -> i32 {
-        if (1..=3).contains(&configured) {
-            configured
-        } else if self.height >= 1600 {
-            3
-        } else {
-            2
         }
     }
 
-    fn compute_ticker_rect(&self) -> DirtyRect {
-        let s = self.effective_scale(self.config.ticker_scale);
-        let w = (156 * s).min(self.width as i32 - 8).max(160);
-        let row_h = font_height(s) + 7 * s;
-        let h = (15 * s) + 3 * row_h + 6 * s;
-        place_pane(
-            self.config.ticker_x_pct,
-            self.config.ticker_y_pct,
-            w,
-            h,
-            self.width as i32,
-            self.height as i32,
-            matches!(self.attach, AttachMode::Windowed),
-        )
-    }
-
-    fn compute_media_rect(&self) -> DirtyRect {
-        let s = self.effective_scale(self.config.media_scale);
-        let art_px = if self.config.show_album_art {
-            ART_SIZE as i32
-        } else {
-            0
-        };
-        let pad = 6 * s;
-        let w = if self.config.show_album_art {
-            (196 * s).min(self.width as i32 - 8).max(200)
-        } else {
-            (156 * s).min(self.width as i32 - 8).max(160)
-        };
-        let text_h = font_height((s - 1).max(1)) * 2 + font_height(s) + 13 * s;
-        let h = art_px.max(text_h) + pad * 2;
-        place_pane(
-            self.config.media_x_pct,
-            self.config.media_y_pct,
-            w,
-            h,
-            self.width as i32,
-            self.height as i32,
-            matches!(self.attach, AttachMode::Windowed),
-        )
-    }
-
-    fn restore_patches(&mut self) -> (Option<DirtyRect>, Option<DirtyRect>) {
-        // Restore in reverse draw order so overlapping panes restore cleanly.
-        let r_m = self
-            .saved_media
-            .take()
-            .map(|p| p.restore(&mut self.framebuffer, self.stride));
-        let r_t = self
-            .saved_ticker
-            .take()
-            .map(|p| p.restore(&mut self.framebuffer, self.stride));
-        (r_t, r_m)
-    }
-
-    fn redraw_all_panes(&mut self) {
-        let _ = self.restore_patches();
-        self.ticker_rect = self.compute_ticker_rect();
-        self.media_rect = self.compute_media_rect();
-
-        if self.config.show_ticker {
-            self.saved_ticker = SavedPatch::capture(
-                &self.framebuffer,
-                self.width,
-                self.height,
-                self.stride,
-                self.ticker_rect,
-            );
-            self.draw_ticker_into_buffer();
-        }
-        if self.config.show_media {
-            self.saved_media = SavedPatch::capture(
-                &self.framebuffer,
-                self.width,
-                self.height,
-                self.stride,
-                self.media_rect,
-            );
-            self.draw_media_into_buffer();
-        }
+    fn is_windowed(&self) -> bool {
+        matches!(self.attach, AttachMode::Windowed)
     }
 
     fn relayout_and_blit(&mut self, hdc: HDC) {
-        let (old_t, old_m) = self.restore_patches();
-        self.ticker_rect = self.compute_ticker_rect();
-        self.media_rect = self.compute_media_rect();
-
-        if self.config.show_ticker {
-            self.saved_ticker = SavedPatch::capture(
-                &self.framebuffer,
-                self.width,
-                self.height,
-                self.stride,
-                self.ticker_rect,
-            );
-            self.draw_ticker_into_buffer();
-        }
-        if self.config.show_media {
-            self.saved_media = SavedPatch::capture(
-                &self.framebuffer,
-                self.width,
-                self.height,
-                self.stride,
-                self.media_rect,
-            );
-            self.draw_media_into_buffer();
-        }
-
-        if let Some(r) = old_t {
+        let t_snap = self
+            .ticker_data
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let m_snap = self
+            .media_data
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let dirty = self
+            .scene
+            .relayout_panes(&self.config, self.is_windowed(), &t_snap, &m_snap);
+        for r in dirty {
             self.blit_dirty(hdc, r);
-        }
-        if let Some(r) = old_m {
-            self.blit_dirty(hdc, r);
-        }
-        if self.config.show_ticker {
-            self.blit_dirty(hdc, self.ticker_rect);
-        }
-        if self.config.show_media {
-            self.blit_dirty(hdc, self.media_rect);
         }
     }
 
@@ -375,27 +168,48 @@ impl AppState {
     }
 
     fn rebuild_background(&mut self) -> Option<String> {
-        self.saved_ticker = None;
-        self.saved_media = None;
-        let (fb, custom_pal, warning) = build_background(
-            self.config.scene,
-            self.config.custom_bg_path.as_deref(),
-            self.width,
-            self.height,
-            self.stride,
+        let t_snap = self
+            .ticker_data
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let m_snap = self
+            .media_data
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let warning = self
+            .scene
+            .rebuild_background(&self.config, self.is_windowed(), &t_snap, &m_snap);
+        self.bmi = make_bmi(
+            self.scene.width,
+            self.scene.height,
+            self.scene.stride,
+            self.scene.palette.colors,
         );
-        self.framebuffer = fb;
-        self.palette = PaletteEngine::new(self.config.scene, custom_pal);
-        self.bmi = make_bmi(self.width, self.height, self.stride, self.palette.colors);
-        self.redraw_all_panes();
         warning
     }
 
     fn resize_surface(&mut self, new_w: usize, new_h: usize) {
-        self.width = new_w.max(320);
-        self.height = new_h.max(240);
-        self.stride = (self.width + 3) & !3;
-        let _ = self.rebuild_background();
+        let t_snap = self
+            .ticker_data
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let m_snap = self
+            .media_data
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let _ = self
+            .scene
+            .resize(new_w, new_h, &self.config, self.is_windowed(), &t_snap, &m_snap);
+        self.bmi = make_bmi(
+            self.scene.width,
+            self.scene.height,
+            self.scene.stride,
+            self.scene.palette.colors,
+        );
     }
 
     fn sync_timer(&mut self) {
@@ -414,9 +228,8 @@ impl AppState {
     }
 
     fn tick_palette(&mut self) {
-        let dt = 1.0 / self.config.fps.clamp(4, 15) as f32;
-        self.palette.tick(dt, self.config.cycle_speed);
-        self.bmi.colors = self.palette.colors;
+        self.scene.tick_palette(&self.config);
+        self.bmi.colors = self.scene.palette.colors;
     }
 
     fn restart_ticker_nonblocking(&mut self) {
@@ -424,160 +237,20 @@ impl AppState {
             old.stop_nonblocking();
         }
         let tcfg = TickerConfig::from_app_config(&self.config);
+        let hwnd_raw = self.hwnd.0 as isize;
         self.ticker_handle = Some(spawn_ticker(
             tcfg,
             Arc::clone(&self.ticker_data),
             Arc::clone(&self.ticker_gen),
-            self.hwnd.0 as isize,
-            WM_TICKER_UPDATE,
+            move || unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut core::ffi::c_void)),
+                    WM_TICKER_UPDATE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            },
         ));
-    }
-
-    fn draw_ticker_into_buffer(&mut self) {
-        let snap = self
-            .ticker_data
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-
-        let r = self.ticker_rect;
-        if r.is_empty() {
-            return;
-        }
-        let s = self.effective_scale(self.config.ticker_scale);
-        let hs = (s - 1).max(1);
-        let pad = 6 * s;
-        let header_h = 13 * s;
-
-        let mut c = Canvas {
-            buf: &mut self.framebuffer,
-            width: self.width,
-            height: self.height,
-            stride: self.stride,
-        };
-
-        c.fill_rect(r.x, r.y, r.w, r.h, idx::PANEL_BG);
-        c.fill_rect(r.x, r.y, r.w, header_h, idx::PANEL_HEADER_BG);
-        c.draw_rect_border(r.x, r.y, r.w, r.h, idx::PANEL_BORDER);
-        c.draw_hline(r.x, r.y + header_h, r.w, idx::PANEL_BORDER);
-
-        let header_text_y = r.y + (header_h - font_height(hs)) / 2;
-        c.draw_text(r.x + pad, header_text_y, "TICKER", idx::TEXT_PRIMARY, hs);
-
-        let badge_color = if snap.is_live {
-            idx::ACCENT_GREEN
-        } else {
-            idx::ACCENT_AMBER
-        };
-        let status_label = format!("{} {}", snap.status, snap.updated_hhmm);
-        let dot_r = (hs + 1).min(3);
-        let status_w = Canvas::measure_text(&status_label, hs);
-        let dot_x = r.x + r.w - pad - status_w - dot_r * 3;
-        c.draw_dot(dot_x, r.y + header_h / 2, dot_r, badge_color);
-        c.draw_text_right(r.x + r.w - pad, header_text_y, &status_label, badge_color, hs);
-
-        let row_h = font_height(s) + 7 * s;
-        let mut cy = r.y + header_h + 4 * s;
-        for (i, q) in snap.quotes.iter().take(3).enumerate() {
-            if cy + row_h > r.y + r.h {
-                break;
-            }
-            if i > 0 {
-                c.draw_hline(r.x + pad, cy - 2 * s, r.w - pad * 2, idx::PANEL_BORDER);
-            }
-            let text_y = cy + (row_h - font_height(s)) / 2;
-            c.draw_text(r.x + pad, text_y, &q.symbol, idx::TEXT_PRIMARY, s);
-
-            let chg_color = if q.change_pct >= 0.0 {
-                idx::ACCENT_GREEN
-            } else {
-                idx::ACCENT_RED
-            };
-            let chg_str = format!("{:+.2}%", q.change_pct);
-            let chg_w = Canvas::measure_text(&chg_str, hs);
-            let chg_y = cy + (row_h - font_height(hs)) / 2;
-            c.draw_text_right(r.x + r.w - pad, chg_y, &chg_str, chg_color, hs);
-
-            let price_str = format_price(q.price);
-            c.draw_text_right(
-                r.x + r.w - pad - chg_w - 6 * s,
-                text_y,
-                &price_str,
-                idx::TEXT_PRIMARY,
-                s,
-            );
-            cy += row_h;
-        }
-    }
-
-    fn draw_media_into_buffer(&mut self) {
-        let snap = self
-            .media_data
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-
-        let r = self.media_rect;
-        if r.is_empty() {
-            return;
-        }
-        let s = self.effective_scale(self.config.media_scale);
-        let hs = (s - 1).max(1);
-        let pad = 6 * s;
-        let art_px = ART_SIZE as i32;
-
-        let mut c = Canvas {
-            buf: &mut self.framebuffer,
-            width: self.width,
-            height: self.height,
-            stride: self.stride,
-        };
-
-        c.fill_rect(r.x, r.y, r.w, r.h, idx::PANEL_BG);
-        c.draw_rect_border(r.x, r.y, r.w, r.h, idx::PANEL_BORDER);
-
-        let tx = if self.config.show_album_art {
-            let art_x = r.x + pad;
-            let art_y = r.y + (r.h - art_px) / 2;
-            if let Some(ref art) = snap.art {
-                c.draw_indexed_art(art_x, art_y, ART_SIZE, ART_SIZE, art);
-            } else {
-                draw_placeholder_vinyl(&mut c, art_x, art_y, art_px);
-            }
-            c.draw_rect_border(art_x - 1, art_y - 1, art_px + 2, art_px + 2, idx::PANEL_BORDER);
-            art_x + art_px + 7 * s
-        } else {
-            r.x + pad
-        };
-
-        let max_w = (r.x + r.w - pad - tx).max(20);
-        let icon_size = font_height(hs).max(7);
-
-        let (state_label, state_color) = match snap.state {
-            PlayState::Playing => ("NOW PLAYING", idx::ACCENT_GREEN),
-            PlayState::Paused => ("PAUSED", idx::ACCENT_AMBER),
-            PlayState::Stopped => ("STOPPED", idx::TEXT_MUTED),
-            PlayState::Idle => ("MEDIA IDLE", idx::TEXT_MUTED),
-        };
-
-        let total_text_h = font_height(hs) + 6 * s + font_height(s) + 5 * s + font_height(hs);
-        let row1_y = r.y + ((r.h - total_text_h) / 2).max(pad);
-        match snap.state {
-            PlayState::Playing => c.draw_play_icon(tx, row1_y, icon_size, state_color),
-            PlayState::Paused => c.draw_pause_icon(tx, row1_y, icon_size, state_color),
-            PlayState::Stopped | PlayState::Idle => {
-                c.draw_stop_icon(tx + 1, row1_y + 1, (icon_size - 2).max(4), state_color)
-            }
-        }
-        c.draw_text(tx + icon_size + 5, row1_y, state_label, state_color, hs);
-
-        let row2_y = row1_y + font_height(hs) + 6 * s;
-        let title_trunc = Canvas::truncate_to_width(&snap.title, max_w, s);
-        c.draw_text(tx, row2_y, &title_trunc, idx::TEXT_PRIMARY, s);
-
-        let row3_y = row2_y + font_height(s) + 5 * s;
-        let artist_trunc = Canvas::truncate_to_width(&snap.artist, max_w, hs);
-        c.draw_text(tx, row3_y, &artist_trunc, idx::TEXT_MUTED, hs);
     }
 
     fn blit_full(&self, hdc: HDC) {
@@ -586,13 +259,13 @@ impl AppState {
                 hdc,
                 0,
                 0,
-                self.width as u32,
-                self.height as u32,
+                self.scene.width as u32,
+                self.scene.height as u32,
                 0,
                 0,
                 0,
-                self.height as u32,
-                self.framebuffer.as_ptr() as *const core::ffi::c_void,
+                self.scene.height as u32,
+                self.scene.framebuffer.as_ptr() as *const core::ffi::c_void,
                 &self.bmi as *const BitmapInfo256 as *const BITMAPINFO,
                 DIB_RGB_COLORS,
             );
@@ -602,8 +275,8 @@ impl AppState {
     fn blit_dirty(&self, hdc: HDC, rect: DirtyRect) {
         let x0 = rect.x.max(0) as usize;
         let y0 = rect.y.max(0) as usize;
-        let x1 = (rect.x + rect.w).min(self.width as i32).max(0) as usize;
-        let y1 = (rect.y + rect.h).min(self.height as i32).max(0) as usize;
+        let x1 = (rect.x + rect.w).min(self.scene.width as i32).max(0) as usize;
+        let y1 = (rect.y + rect.h).min(self.scene.height as i32).max(0) as usize;
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -612,12 +285,12 @@ impl AppState {
         let slice_bmi = BitmapInfo256 {
             header: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: self.width as i32,
+                biWidth: self.scene.width as i32,
                 biHeight: -(rh as i32),
                 biPlanes: 1,
                 biBitCount: 8,
                 biCompression: BI_RGB.0,
-                biSizeImage: (self.stride * rh as usize) as u32,
+                biSizeImage: (self.scene.stride * rh as usize) as u32,
                 biXPelsPerMeter: 0,
                 biYPelsPerMeter: 0,
                 biClrUsed: 256,
@@ -626,7 +299,7 @@ impl AppState {
             colors: self.bmi.colors,
         };
         unsafe {
-            let row_ptr = self.framebuffer.as_ptr().add(y0 * self.stride);
+            let row_ptr = self.scene.framebuffer.as_ptr().add(y0 * self.scene.stride);
             SetDIBitsToDevice(
                 hdc,
                 x0 as i32,
@@ -728,7 +401,7 @@ impl AppState {
     }
 }
 
-fn make_bmi(width: usize, height: usize, stride: usize, colors: [RGBQUAD; 256]) -> BitmapInfo256 {
+fn make_bmi(width: usize, height: usize, stride: usize, colors: [RgbQuad; 256]) -> BitmapInfo256 {
     BitmapInfo256 {
         header: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -744,64 +417,6 @@ fn make_bmi(width: usize, height: usize, stride: usize, colors: [RGBQUAD; 256]) 
             biClrImportant: 0,
         },
         colors,
-    }
-}
-
-fn place_pane(
-    x_pct: f32,
-    y_pct: f32,
-    pane_w: i32,
-    pane_h: i32,
-    screen_w: i32,
-    screen_h: i32,
-    windowed: bool,
-) -> DirtyRect {
-    let margin = if windowed { 18 } else { 28 };
-    let taskbar_pad = if windowed { 18 } else { 72 };
-    let max_x = (screen_w - pane_w - margin * 2).max(0);
-    let max_y = (screen_h - pane_h - margin - taskbar_pad).max(0);
-    let x = (margin + (x_pct.clamp(0.0, 1.0) * max_x as f32).round() as i32)
-        .clamp(0, (screen_w - pane_w).max(0));
-    let y = (margin + (y_pct.clamp(0.0, 1.0) * max_y as f32).round() as i32)
-        .clamp(0, (screen_h - pane_h).max(0));
-    DirtyRect {
-        x,
-        y,
-        w: pane_w.min(screen_w).max(0),
-        h: pane_h.min(screen_h).max(0),
-    }
-}
-
-fn draw_placeholder_vinyl(c: &mut Canvas<'_>, x: i32, y: i32, size: i32) {
-    c.fill_rect(x, y, size, size, idx::ART_BASE);
-    for dy in 0..size {
-        for dx in 0..size {
-            let rx = dx - size / 2;
-            let ry = dy - size / 2;
-            let d = ((rx * rx + ry * ry) as f32).sqrt();
-            let shade = if d < 4.0 {
-                idx::ART_BASE + 7
-            } else if d < 10.0 {
-                idx::ACCENT_AMBER
-            } else if d < 26.0 {
-                idx::ART_BASE + 1 + ((d as i32) % 3) as u8
-            } else if d < 28.0 {
-                idx::ART_BASE + 4
-            } else {
-                idx::ART_BASE
-            };
-            c.put_pixel(x + dx, y + dy, shade);
-        }
-    }
-}
-
-fn format_price(price: f64) -> String {
-    if price >= 10_000.0 {
-        format!("{:.0}", price)
-    } else if price >= 100.0 {
-        format!("{:.2}", price)
-    } else {
-        format!("{:.4}", price)
     }
 }
 
@@ -1238,7 +853,15 @@ pub fn run(windowed: bool, open_settings_on_start: bool, mut config: AppConfig) 
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
 
-    let media_handle = spawn_media_listener(media_data, hwnd.0 as isize, WM_MEDIA_UPDATE);
+    let hwnd_raw = hwnd.0 as isize;
+    let media_handle = spawn_media_listener(media_data, move || unsafe {
+        let _ = PostMessageW(
+            Some(HWND(hwnd_raw as *mut core::ffi::c_void)),
+            WM_MEDIA_UPDATE,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    });
 
     if open_settings_on_start {
         let labels = monitor_labels(&list_monitors());
@@ -1544,51 +1167,5 @@ unsafe extern "system" fn wnd_proc(
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn place_pane_always_stays_inside_screen() {
-        let r = place_pane(1.0, 1.0, 320, 120, 640, 480, false);
-        assert!(r.x >= 0 && r.y >= 0);
-        assert!(r.x + r.w <= 640 && r.y + r.h <= 480);
-
-        let tiny = place_pane(0.5, 0.5, 500, 400, 320, 240, false);
-        assert_eq!(tiny.x, 0);
-        assert_eq!(tiny.y, 0);
-        assert!(tiny.w <= 320 && tiny.h <= 240);
-    }
-
-    #[test]
-    fn saved_patch_overlap_restores_exact_background() {
-        let (w, h, stride) = (64usize, 48usize, 64usize);
-        let original: Vec<u8> = (0..(stride * h)).map(|i| (i % 200) as u8).collect();
-        let mut buf = original.clone();
-
-        let r_t = DirtyRect { x: 10, y: 10, w: 20, h: 16 };
-        let r_m = DirtyRect { x: 20, y: 14, w: 22, h: 18 };
-
-        let p_t = SavedPatch::capture(&buf, w, h, stride, r_t).unwrap();
-        buf.iter_mut().enumerate().for_each(|(i, px)| {
-            let (x, y) = (i % stride, i / stride);
-            if x >= 10 && x < 30 && y >= 10 && y < 26 {
-                *px = 240;
-            }
-        });
-        let p_m = SavedPatch::capture(&buf, w, h, stride, r_m).unwrap();
-        buf.iter_mut().enumerate().for_each(|(i, px)| {
-            let (x, y) = (i % stride, i / stride);
-            if x >= 20 && x < 42 && y >= 14 && y < 32 {
-                *px = 245;
-            }
-        });
-
-        p_m.restore(&mut buf, stride);
-        p_t.restore(&mut buf, stride);
-        assert_eq!(buf, original);
     }
 }

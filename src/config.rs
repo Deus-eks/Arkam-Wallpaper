@@ -311,12 +311,31 @@ impl AppConfig {
 }
 
 pub fn config_path() -> PathBuf {
+    #[cfg(windows)]
     if let Ok(appdata) = std::env::var("APPDATA")
         && !appdata.trim().is_empty()
     {
         return PathBuf::from(appdata)
             .join("FerrariLiveWallpaper")
             .join("config.json");
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg)
+                .join("FerrariLiveWallpaper")
+                .join("config.json");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("FerrariLiveWallpaper")
+                .join("config.json");
+        }
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()

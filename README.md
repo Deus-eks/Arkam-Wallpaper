@@ -2,11 +2,12 @@
 
 Ultra-low-overhead Windows live wallpaper written in Rust using pure CPU rendering, an 8-bit indexed framebuffer (`SetDIBitsToDevice`), and Mark Ferrari-style palette cycling at a capped **10 FPS**. No Direct3D, Vulkan, OpenGL, WebGPU, or browser runtime—keeps discrete GPUs asleep.
 
-Supports both:
+Supports:
 - **Windows 11 24H2+ (Build 26100+):** layered child of `Progman` placed directly behind `SHELLDLL_DefView`.
 - **Windows 10 / 11 pre-24H2:** classic sibling `WorkerW` behind `SHELLDLL_DefView`.
+- **Linux / Wayland:** pure-CPU double-buffered `wl_shm` (`Xrgb8888`) via `wlr-layer-shell` (`Layer::Background`, empty input region) for Sway, Hyprland, River, Niri, Wayfire, Labwc, and other wlroots-compatible compositors, plus `xdg-shell` for `--windowed` preview.
 
-## Build & Run
+## Build & Run (Windows)
 
 ```powershell
 cargo build --release
@@ -14,6 +15,23 @@ cargo build --release
 # cargo +stable-x86_64-pc-windows-gnu build --release
 .\target\release\live_wallpaper.exe
 ```
+
+## Build & Run (Linux / Wayland)
+
+```bash
+cargo build --release
+./target/release/live_wallpaper
+# Or preview in a regular xdg-shell window:
+./target/release/live_wallpaper --windowed
+```
+
+Wayland notes:
+- Uses `zwlr_layer_shell_v1` on `Layer::Background` with `exclusive_zone(-1)`, `KeyboardInteractivity::None`, and an empty input region so mouse/keyboard events pass straight through to your desktop.
+- Renders pure-CPU via double-buffered `wl_shm` (`Xrgb8888`) using `memfd_create` and `surface.damage_buffer` — no GPU/EGL/Vulkan/OpenGL context created.
+- Media pane uses event-driven MPRIS2 via `playerctl --follow` if installed (gracefully stays idle otherwise), with album art decoded in pure Rust.
+- Config file path follows XDG: `$XDG_CONFIG_HOME/FerrariLiveWallpaper/config.json` (or `~/.config/FerrariLiveWallpaper/config.json`).
+- Non-ASCII Unicode in the media pane uses a built-in ASCII fallback mapping on Linux (no fontconfig/freetype dependency).
+- Exit cleanly with **Ctrl+C** or `SIGTERM`.
 
 Optional flags:
 
