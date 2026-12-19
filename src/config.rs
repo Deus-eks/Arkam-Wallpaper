@@ -14,6 +14,7 @@ pub enum ScenePreset {
     CustomImage,
 }
 
+#[allow(dead_code)]
 impl ScenePreset {
     pub const ALL: [ScenePreset; 5] = [
         ScenePreset::DuskLake,
@@ -74,6 +75,7 @@ pub enum Corner {
 pub struct AppConfig {
     pub scene: ScenePreset,
     pub custom_bg_path: Option<String>,
+    pub custom_images: Vec<String>,
     pub fps: u32,
     pub cycle_speed: f32,
     pub blend_shift: bool,
@@ -94,11 +96,19 @@ pub struct AppConfig {
     pub ticker_symbols: Vec<String>,
 }
 
+pub const DEFAULT_TICKER_URL: &str =
+    "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range=1d";
+
+pub fn default_ticker_symbols() -> Vec<String> {
+    vec!["NVDA".into(), "VOOG".into(), "MSFT".into(), "ACN".into()]
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             scene: ScenePreset::DuskLake,
             custom_bg_path: None,
+            custom_images: Vec::new(),
             fps: 10,
             cycle_speed: 1.0,
             blend_shift: true,
@@ -113,9 +123,9 @@ impl Default for AppConfig {
             media_y_pct: 1.0,
             ticker_scale: 0,
             media_scale: 0,
-            ticker_url: String::new(),
+            ticker_url: DEFAULT_TICKER_URL.to_string(),
             ticker_interval_secs: 20,
-            ticker_symbols: vec!["BTC".into(), "ETH".into(), "NIFTY".into()],
+            ticker_symbols: default_ticker_symbols(),
         }
     }
 }
@@ -134,7 +144,7 @@ impl AppConfig {
         self.ticker_url = sanitize_url(&self.ticker_url);
 
         if self.ticker_symbols.is_empty() {
-            self.ticker_symbols = vec!["BTC".into(), "ETH".into(), "NIFTY".into()];
+            self.ticker_symbols = default_ticker_symbols();
         } else {
             self.ticker_symbols = parse_symbols(&self.ticker_symbols.join(","));
         }
@@ -146,6 +156,38 @@ impl AppConfig {
             } else {
                 self.custom_bg_path = Some(trimmed.to_string());
             }
+        }
+        let mut deduped: Vec<String> = Vec::new();
+        for p in &self.custom_images {
+            let trimmed = p.trim();
+            if !trimmed.is_empty()
+                && !deduped.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed))
+            {
+                deduped.push(trimmed.to_string());
+            }
+        }
+        self.custom_images = deduped;
+        if let Some(ref p) = self.custom_bg_path
+            && !self
+                .custom_images
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(p))
+        {
+            self.custom_images.push(p.clone());
+        }
+    }
+
+    pub fn add_custom_image(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self
+            .custom_images
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            self.custom_images.push(trimmed.to_string());
         }
     }
 
@@ -202,6 +244,12 @@ impl AppConfig {
         }
         if let Some(s) = v.get("custom_bg_path").and_then(|x| x.as_str()) {
             cfg.custom_bg_path = Some(s.to_string());
+        }
+        if let Some(arr) = v.get("custom_images").and_then(|x| x.as_array()) {
+            cfg.custom_images = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect();
         }
         if let Some(n) = v.get("fps").and_then(|x| x.as_u64()) {
             cfg.fps = n as u32;
@@ -277,6 +325,7 @@ impl AppConfig {
         let payload = json!({
             "scene": clean.scene.as_str(),
             "custom_bg_path": clean.custom_bg_path,
+            "custom_images": clean.custom_images,
             "fps": clean.fps,
             "cycle_speed": clean.cycle_speed,
             "blend_shift": clean.blend_shift,
@@ -372,13 +421,13 @@ pub fn parse_symbols(raw: &str) -> Vec<String> {
             .to_ascii_uppercase();
         if !cleaned.is_empty() && !out.contains(&cleaned) {
             out.push(cleaned);
-            if out.len() >= 3 {
+            if out.len() >= 4 {
                 break;
             }
         }
     }
     if out.is_empty() {
-        vec!["BTC".into(), "ETH".into(), "NIFTY".into()]
+        default_ticker_symbols()
     } else {
         out
     }
@@ -440,15 +489,15 @@ mod tests {
         assert_eq!(cfg.media_scale, 3);
         assert_eq!(cfg.ticker_interval_secs, 10);
         assert!(cfg.ticker_url.is_empty());
-        assert_eq!(cfg.ticker_symbols, vec!["BTC", "ETH", "NIFTY"]);
+        assert_eq!(cfg.ticker_symbols, vec!["NVDA", "VOOG", "MSFT", "ACN"]);
         assert!(cfg.custom_bg_path.is_none());
     }
 
     #[test]
-    fn parse_symbols_cleans_dedupes_and_limits_to_three() {
-        let parsed = parse_symbols(" btc, eth , btc, sol!!, ^nsei, extra ");
-        assert_eq!(parsed, vec!["BTC", "ETH", "SOL"]);
-        assert_eq!(parse_symbols("   ,,,  "), vec!["BTC", "ETH", "NIFTY"]);
+    fn parse_symbols_cleans_dedupes_and_limits_to_four() {
+        let parsed = parse_symbols(" nvda, voog , nvda, msft!!, acn, extra ");
+        assert_eq!(parsed, vec!["NVDA", "VOOG", "MSFT", "ACN"]);
+        assert_eq!(parse_symbols("   ,,,  "), vec!["NVDA", "VOOG", "MSFT", "ACN"]);
     }
 
     #[test]

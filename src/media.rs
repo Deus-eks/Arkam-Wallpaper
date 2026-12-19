@@ -193,18 +193,25 @@ mod platform {
                 .lock()
                 .map(|k| *k != track_key)
                 .unwrap_or(true);
+            let cached_art = if track_changed {
+                None
+            } else {
+                self.last_art.lock().ok().and_then(|a| a.clone())
+            };
 
-            let art = if track_changed {
-                let new_art = thumb_ref.as_ref().and_then(fetch_and_dither_art);
+            // Always retry fetching album art if it was missing on the first event
+            // (players like Spotify/Chrome often emit title+artist before the thumbnail is ready).
+            let art = if cached_art.is_some() {
+                cached_art
+            } else {
+                let fetched = thumb_ref.as_ref().and_then(fetch_and_dither_art);
                 if let Ok(mut k) = self.last_track_key.lock() {
                     *k = track_key;
                 }
                 if let Ok(mut a) = self.last_art.lock() {
-                    *a = new_art.clone();
+                    *a = fetched.clone();
                 }
-                new_art
-            } else {
-                self.last_art.lock().ok().and_then(|a| a.clone())
+                fetched
             };
 
             if let Ok(mut snap) = self.snapshot.lock() {
@@ -321,21 +328,47 @@ mod platform {
     fn fetch_and_dither_art(thumb_ref: &IRandomAccessStreamReference) -> Option<Vec<u8>> {
         let stream = thumb_ref.OpenReadAsync().ok()?.join().ok()?;
         let size = stream.Size().ok()?;
-        if size == 0 || size > 4 * 1024 * 1024 {
+        const MAX_ART_BYTES: usize = 4 * 1024 * 1024;
+        if size > MAX_ART_BYTES as u64 {
             return None;
         }
 
         let input = stream.GetInputStreamAt(0).ok()?;
         let reader = DataReader::CreateDataReader(&input).ok()?;
         reader
-            .SetInputStreamOptions(InputStreamOptions::ReadAhead)
+            .SetInputStreamOptions(InputStreamOptions::Partial)
             .ok()?;
-        let loaded = reader.LoadAsync(size as u32).ok()?.join().ok()?;
-        if loaded == 0 {
+
+        let mut bytes: Vec<u8> = if size > 0 {
+            Vec::with_capacity(size as usize)
+        } else {
+            Vec::new()
+        };
+        let chunk_size: u32 = 64 * 1024;
+        loop {
+            let remaining = if size > 0 {
+                let left = (size as usize).saturating_sub(bytes.len());
+                if left == 0 {
+                    break;
+                }
+                left.min(chunk_size as usize) as u32
+            } else {
+                chunk_size
+            };
+            let loaded = reader.LoadAsync(remaining).ok()?.join().ok()?;
+            if loaded == 0 {
+                break;
+            }
+            if bytes.len() + loaded as usize > MAX_ART_BYTES {
+                return None;
+            }
+            let mut chunk = vec![0u8; loaded as usize];
+            reader.ReadBytes(&mut chunk).ok()?;
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() {
             return None;
         }
-        let mut bytes = vec![0u8; loaded as usize];
-        reader.ReadBytes(&mut bytes).ok()?;
 
         let rgba = decode_and_scale_wic(&bytes, ART_SIZE as u32, ART_SIZE as u32)?;
         Some(dither_rgba_to_art_palette(&rgba, ART_SIZE, ART_SIZE))

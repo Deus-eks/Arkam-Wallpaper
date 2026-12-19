@@ -17,7 +17,8 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING,
-    CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW,
+    CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CreateWindowExW,
+    DefWindowProcW,
     DestroyWindow, ES_AUTOHSCROLL, ES_NUMBER, GWLP_USERDATA, GetClientRect,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HMENU, IDYES, MB_ICONQUESTION,
     MB_YESNO, MessageBoxW, PostMessageW, RegisterClassW, SPI_GETNONCLIENTMETRICS, SW_RESTORE,
@@ -41,6 +42,81 @@ pub const FLAG_EXIT_APP: usize = 1 << 5;
 
 const FPS_OPTIONS: [u32; 6] = [4, 6, 8, 10, 12, 15];
 const SPEED_OPTIONS: [f32; 6] = [0.5, 0.75, 1.0, 1.5, 2.0, 3.0];
+const BUILTIN_PRESETS: [ScenePreset; 4] = [
+    ScenePreset::DuskLake,
+    ScenePreset::AuroraFjord,
+    ScenePreset::SunsetMesa,
+    ScenePreset::RainyNeon,
+];
+
+fn is_supported_scene_file(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "json" | "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif"
+    )
+}
+
+fn image_display_label(path: &str) -> String {
+    let stem = Path::new(path)
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path);
+    stem.replace(['-', '_'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn collect_scene_images(cfg: &AppConfig) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |p: String| {
+        let trimmed = p.trim();
+        if !trimmed.is_empty()
+            && !out.iter().any(|e| e.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+        }
+    };
+
+    for p in &cfg.custom_images {
+        push_unique(p.clone());
+    }
+    if let Some(ref p) = cfg.custom_bg_path {
+        push_unique(p.clone());
+    }
+
+    // Auto-discover bundled/local scenes inside `images/` next to cwd or executable.
+    let mut dirs = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.join("images"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let d = parent.join("images");
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    for dir in dirs {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            let mut found: Vec<String> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && is_supported_scene_file(p))
+                .filter_map(|p| p.to_str().map(|s| s.to_string()))
+                .collect();
+            found.sort_by_key(|a| a.to_ascii_lowercase());
+            for p in found {
+                push_unique(p);
+            }
+        }
+    }
+    out
+}
 
 // Control IDs
 const ID_SCENE_COMBO: isize = 101;
@@ -165,6 +241,7 @@ struct SettingsState {
     shared_config: Arc<Mutex<AppConfig>>,
     draft: AppConfig,
     monitor_labels: Vec<String>,
+    scene_image_paths: Vec<String>,
     ui_font: Option<HFONT>,
     preview_hwnd: HWND,
     hwnd: HWND,
@@ -209,13 +286,64 @@ impl SettingsState {
         set_child_text(self.hwnd, ID_STATUS_LABEL, msg);
     }
 
+    fn rebuild_scene_combo(&mut self) {
+        self.scene_image_paths = collect_scene_images(&self.draft);
+        send_child_msg(self.hwnd, ID_SCENE_COMBO, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
+        for preset in BUILTIN_PRESETS {
+            let name = HSTRING::from(preset.display_name());
+            send_child_msg(
+                self.hwnd,
+                ID_SCENE_COMBO,
+                CB_ADDSTRING,
+                WPARAM(0),
+                LPARAM(name.as_ptr() as isize),
+            );
+        }
+        for path in &self.scene_image_paths {
+            let label = HSTRING::from(image_display_label(path));
+            send_child_msg(
+                self.hwnd,
+                ID_SCENE_COMBO,
+                CB_ADDSTRING,
+                WPARAM(0),
+                LPARAM(label.as_ptr() as isize),
+            );
+        }
+        let browse = HSTRING::from("Custom Image...");
+        send_child_msg(
+            self.hwnd,
+            ID_SCENE_COMBO,
+            CB_ADDSTRING,
+            WPARAM(0),
+            LPARAM(browse.as_ptr() as isize),
+        );
+    }
+
+    fn selected_scene_combo_index(&self) -> usize {
+        if self.draft.scene == ScenePreset::CustomImage {
+            if let Some(ref cur) = self.draft.custom_bg_path
+                && let Some(pos) = self
+                    .scene_image_paths
+                    .iter()
+                    .position(|p| p.eq_ignore_ascii_case(cur))
+            {
+                return BUILTIN_PRESETS.len() + pos;
+            }
+            return BUILTIN_PRESETS.len() + self.scene_image_paths.len();
+        }
+        BUILTIN_PRESETS
+            .iter()
+            .position(|&p| p == self.draft.scene)
+            .unwrap_or(0)
+    }
+
     fn refresh_controls_from_draft(&self) {
         unsafe {
             send_child_msg(
                 self.hwnd,
                 ID_SCENE_COMBO,
                 CB_SETCURSEL,
-                WPARAM(self.draft.scene.index()),
+                WPARAM(self.selected_scene_combo_index()),
                 LPARAM(0),
             );
             let img_label = match self.draft.custom_bg_path.as_deref() {
@@ -295,7 +423,7 @@ impl SettingsState {
         self.sync_preview();
     }
 
-    fn pull_ticker_fields(&mut self) -> Result<(), String> {
+    fn pull_ticker_fields(&mut self) -> Result<Option<String>, String> {
         let raw_url = get_child_text(self.hwnd, ID_TICKER_URL);
         let trimmed_url = raw_url.trim();
         if !trimmed_url.is_empty() {
@@ -312,10 +440,16 @@ impl SettingsState {
         self.draft.ticker_symbols = parse_symbols(&raw_syms);
 
         let raw_int = get_child_text(self.hwnd, ID_TICKER_INTERVAL);
-        let secs = raw_int.trim().parse::<u64>().unwrap_or(20).clamp(10, 300);
+        let cleaned_int = raw_int.trim().trim_end_matches(['s', 'S']).trim();
+        let (secs, note) = match cleaned_int.parse::<u64>() {
+            Ok(v) if v < 10 => (10, Some("Interval min is 10s (clamped to 10s).".to_string())),
+            Ok(v) if v > 300 => (300, Some("Interval max is 300s (clamped to 300s).".to_string())),
+            Ok(v) => (v, None),
+            Err(_) => (20, Some("Invalid interval; reset to 20s.".to_string())),
+        };
         self.draft.ticker_interval_secs = secs;
         self.draft.sanitize();
-        Ok(())
+        Ok(note)
     }
 }
 
@@ -408,16 +542,18 @@ pub fn open_or_focus(
     let ui_font = create_system_ui_font(dpi);
     let preview_hwnd = build_controls(hwnd, hinstance.into(), s, ui_font, &monitor_labels, &draft);
 
-    let state = Box::new(SettingsState {
+    let mut state = Box::new(SettingsState {
         wallpaper_hwnd,
         config_msg,
         shared_config,
         draft,
         monitor_labels,
+        scene_image_paths: Vec::new(),
         ui_font,
         preview_hwnd,
         hwnd,
     });
+    state.rebuild_scene_combo();
     state.refresh_controls_from_draft();
     state.set_status("Changes apply live. Click Save to persist.");
 
@@ -530,13 +666,8 @@ fn build_controls(
     // Group 1: Background & Animation
     add_control(hwnd, hinstance, w!("BUTTON"), w!("Background && Animation"), group_style, none_ex, s(14), s(10), s(532), s(148), 0, font);
     add_control(hwnd, hinstance, w!("STATIC"), w!("Scene:"), Default::default(), none_ex, s(28), s(36), s(48), s(20), 0, font);
-    let scene_cb = add_control(hwnd, hinstance, w!("COMBOBOX"), w!(""), combo_style, none_ex, s(78), s(32), s(210), s(180), ID_SCENE_COMBO, font);
-    for preset in ScenePreset::ALL {
-        let name = HSTRING::from(preset.display_name());
-        unsafe {
-            let _ = SendMessageW(scene_cb, CB_ADDSTRING, None, Some(LPARAM(name.as_ptr() as isize)));
-        }
-    }
+    let scene_cb = add_control(hwnd, hinstance, w!("COMBOBOX"), w!(""), combo_style, none_ex, s(78), s(32), s(210), s(260), ID_SCENE_COMBO, font);
+    let _ = scene_cb;
     add_control(hwnd, hinstance, w!("BUTTON"), w!("Browse Image..."), btn_style, none_ex, s(298), s(31), s(156), s(26), ID_BROWSE_BTN, font);
     add_control(hwnd, hinstance, w!("BUTTON"), w!("Clear"), btn_style, none_ex, s(462), s(31), s(68), s(26), ID_CLEAR_IMG_BTN, font);
     add_control(hwnd, hinstance, w!("STATIC"), w!("Image: (none selected)"), Default::default(), none_ex, s(78), s(63), s(452), s(20), ID_IMG_LABEL, font);
@@ -636,10 +767,10 @@ fn build_controls(
 
     add_control(hwnd, hinstance, w!("STATIC"), w!("Symbols:"), Default::default(), none_ex, s(28), s(492), s(74), s(20), 0, font);
     add_control(hwnd, hinstance, w!("EDIT"), w!(""), edit_style, WS_EX_CLIENTEDGE, s(106), s(488), s(210), s(24), ID_TICKER_SYMBOLS, font);
-    add_control(hwnd, hinstance, w!("STATIC"), w!("Interval (s):"), Default::default(), none_ex, s(328), s(492), s(76), s(20), 0, font);
-    add_control(hwnd, hinstance, w!("EDIT"), w!(""), num_edit_style, WS_EX_CLIENTEDGE, s(406), s(488), s(124), s(24), ID_TICKER_INTERVAL, font);
+    add_control(hwnd, hinstance, w!("STATIC"), w!("Interval (10-300):"), Default::default(), none_ex, s(322), s(492), s(112), s(20), 0, font);
+    add_control(hwnd, hinstance, w!("EDIT"), w!(""), num_edit_style, WS_EX_CLIENTEDGE, s(436), s(488), s(94), s(24), ID_TICKER_INTERVAL, font);
 
-    add_control(hwnd, hinstance, w!("STATIC"), w!("Blank URL uses MOCK data. Supports CoinGecko && JSON maps."), Default::default(), none_ex, s(28), s(527), s(380), s(20), 0, font);
+    add_control(hwnd, hinstance, w!("STATIC"), w!("Blank URL = MOCK. Supports Yahoo Finance, CoinGecko && JSON."), Default::default(), none_ex, s(28), s(527), s(386), s(20), 0, font);
     add_control(hwnd, hinstance, w!("BUTTON"), w!("Apply Ticker"), btn_style, none_ex, s(418), s(522), s(112), s(26), ID_APPLY_TICKER, font);
 
     // Footer status + action buttons
@@ -753,30 +884,46 @@ unsafe extern "system" fn settings_wnd_proc(
                     (ID_SCENE_COMBO, CBN_SELCHANGE) => {
                         let sel = send_child_msg(hwnd, ID_SCENE_COMBO, CB_GETCURSEL, WPARAM(0), LPARAM(0));
                         if sel >= 0 {
-                            state.draft.scene = ScenePreset::from_index(sel as usize);
-                            if state.draft.scene == ScenePreset::CustomImage
-                                && state.draft.custom_bg_path.is_none()
+                            let idx = sel as usize;
+                            if idx < BUILTIN_PRESETS.len() {
+                                state.draft.scene = BUILTIN_PRESETS[idx];
+                                state.refresh_controls_from_draft();
+                                state.commit(FLAG_REBUILD_BG);
+                                state.set_status(&format!("Scene: {}", state.draft.scene.display_name()));
+                            } else if let Some(path) =
+                                state.scene_image_paths.get(idx - BUILTIN_PRESETS.len()).cloned()
                             {
-                                if let Some(path) = pick_background_image(hwnd) {
-                                    state.draft.custom_bg_path = Some(path);
-                                } else {
-                                    state.draft.scene = ScenePreset::DuskLake;
-                                    state.refresh_controls_from_draft();
-                                    return LRESULT(0);
-                                }
+                                let label = image_display_label(&path);
+                                state.draft.add_custom_image(&path);
+                                state.draft.custom_bg_path = Some(path);
+                                state.draft.scene = ScenePreset::CustomImage;
+                                state.refresh_controls_from_draft();
+                                state.commit(FLAG_REBUILD_BG);
+                                state.set_status(&format!("Scene: {label}"));
+                            } else if let Some(path) = pick_background_image(hwnd) {
+                                let label = image_display_label(&path);
+                                state.draft.add_custom_image(&path);
+                                state.draft.custom_bg_path = Some(path);
+                                state.draft.scene = ScenePreset::CustomImage;
+                                state.rebuild_scene_combo();
+                                state.refresh_controls_from_draft();
+                                state.commit(FLAG_REBUILD_BG);
+                                state.set_status(&format!("Added scene: {label}"));
+                            } else {
+                                state.refresh_controls_from_draft();
                             }
-                            state.refresh_controls_from_draft();
-                            state.commit(FLAG_REBUILD_BG);
-                            state.set_status(&format!("Scene: {}", state.draft.scene.display_name()));
                         }
                     }
                     (ID_BROWSE_BTN, BN_CLICKED_CODE) => {
                         if let Some(path) = pick_background_image(hwnd) {
+                            let label = image_display_label(&path);
+                            state.draft.add_custom_image(&path);
                             state.draft.custom_bg_path = Some(path);
                             state.draft.scene = ScenePreset::CustomImage;
+                            state.rebuild_scene_combo();
                             state.refresh_controls_from_draft();
                             state.commit(FLAG_REBUILD_BG);
-                            state.set_status("Loaded custom image / Canvas Cycle scene.");
+                            state.set_status(&format!("Added scene: {label}"));
                         }
                     }
                     (ID_CLEAR_IMG_BTN, BN_CLICKED_CODE) => {
@@ -914,28 +1061,40 @@ unsafe extern "system" fn settings_wnd_proc(
                         state.set_status("Layout reset to default corners.");
                     }
                     (ID_APPLY_TICKER, BN_CLICKED_CODE) => match state.pull_ticker_fields() {
-                        Ok(()) => {
+                        Ok(note) => {
                             state.refresh_controls_from_draft();
                             state.commit(FLAG_TICKER | FLAG_LAYOUT);
-                            let mode = if state.draft.ticker_url.is_empty() {
-                                "MOCK mode"
+                            if let Some(msg) = note {
+                                state.set_status(&msg);
                             } else {
-                                "live URL"
-                            };
-                            state.set_status(&format!("Ticker applied ({mode})."));
+                                let mode = if state.draft.ticker_url.is_empty() {
+                                    "MOCK mode"
+                                } else {
+                                    "live URL"
+                                };
+                                state.set_status(&format!("Ticker applied ({mode})."));
+                            }
                         }
                         Err(e) => state.set_status(&e),
                     },
                     (ID_SAVE_BTN, BN_CLICKED_CODE) => {
-                        if let Err(e) = state.pull_ticker_fields() {
-                            state.set_status(&e);
-                            return LRESULT(0);
-                        }
+                        let note = match state.pull_ticker_fields() {
+                            Ok(n) => n,
+                            Err(e) => {
+                                state.set_status(&e);
+                                return LRESULT(0);
+                            }
+                        };
                         state.draft.sanitize();
+                        state.refresh_controls_from_draft();
                         match state.draft.save() {
                             Ok(_) => {
                                 state.commit(FLAG_TICKER | FLAG_LAYOUT);
-                                state.set_status("Saved cleanly to config.json.");
+                                if let Some(msg) = note {
+                                    state.set_status(&format!("Saved. {msg}"));
+                                } else {
+                                    state.set_status("Saved cleanly to config.json.");
+                                }
                             }
                             Err(e) => state.set_status(&format!("Save failed: {e}")),
                         }

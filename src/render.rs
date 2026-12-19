@@ -125,7 +125,7 @@ pub fn compute_ticker_rect(config: &AppConfig, width: usize, height: usize, wind
     let s = effective_scale(config.ticker_scale, height);
     let w = (156 * s).min(width as i32 - 8).max(160);
     let row_h = font_height(s) + 7 * s;
-    let h = (15 * s) + 3 * row_h + 6 * s;
+    let h = (15 * s) + 4 * row_h + 6 * s;
     place_pane(
         config.ticker_x_pct,
         config.ticker_y_pct,
@@ -229,12 +229,27 @@ pub fn draw_ticker_pane(
     let dot_r = (hs + 1).min(3);
     let status_w = Canvas::measure_text(&status_label, hs);
     let dot_x = r.x + r.w - pad - status_w - dot_r * 3;
-    canvas.draw_dot(dot_x, r.y + header_h / 2, dot_r, badge_color);
+    let dot_y = r.y + header_h / 2;
+    let pulse_ms = snap
+        .updated_at
+        .map(|t| t.elapsed().as_millis())
+        .unwrap_or(u128::MAX);
+    if pulse_ms < 250 {
+        canvas.draw_dot(dot_x, dot_y, dot_r + 2, badge_color);
+        canvas.draw_dot(dot_x, dot_y, dot_r, idx::TEXT_PRIMARY);
+    } else if pulse_ms < 550 {
+        canvas.draw_dot(dot_x, dot_y, dot_r + 1, badge_color);
+    } else if pulse_ms < 850 {
+        canvas.draw_dot(dot_x, dot_y, dot_r, idx::TEXT_PRIMARY);
+        canvas.draw_dot(dot_x, dot_y, (dot_r - 1).max(1), badge_color);
+    } else {
+        canvas.draw_dot(dot_x, dot_y, dot_r, badge_color);
+    }
     canvas.draw_text_right(r.x + r.w - pad, header_text_y, &status_label, badge_color, hs);
 
     let row_h = font_height(s) + 7 * s;
     let mut cy = r.y + header_h + 4 * s;
-    for (i, q) in snap.quotes.iter().take(3).enumerate() {
+    for (i, q) in snap.quotes.iter().take(4).enumerate() {
         if cy + row_h > r.y + r.h {
             break;
         }

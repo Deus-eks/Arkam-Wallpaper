@@ -58,15 +58,26 @@ impl Rgb {
         )
     }
 
+    fn lerp_smooth(self, other: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        // Gamma-2.0 perceptual interpolation avoids mid-transition brightness dips.
+        let inv = 1.0 - t;
+        Self(
+            (self.0 * self.0 * inv + other.0 * other.0 * t).max(0.0).sqrt(),
+            (self.1 * self.1 * inv + other.1 * other.1 * t).max(0.0).sqrt(),
+            (self.2 * self.2 * inv + other.2 * other.2 * t).max(0.0).sqrt(),
+        )
+    }
+
     fn scale(self, k: f32) -> Self {
         Self(self.0 * k, self.1 * k, self.2 * k)
     }
 
     fn to_quad(self) -> RgbQuad {
         RgbQuad {
-            b: self.2.clamp(0.0, 255.0) as u8,
-            g: self.1.clamp(0.0, 255.0) as u8,
-            r: self.0.clamp(0.0, 255.0) as u8,
+            b: (self.2 + 0.5).clamp(0.0, 255.0) as u8,
+            g: (self.1 + 0.5).clamp(0.0, 255.0) as u8,
+            r: (self.0 + 0.5).clamp(0.0, 255.0) as u8,
             reserved: 0,
         }
     }
@@ -515,8 +526,7 @@ impl PaletteEngine {
             let base = self.base_sky[i];
             let warmed = base.lerp(warm_target, sky_warm * 0.08 * (i as f32 / 31.0));
             let pos = ((i as f32 / 31.0) + sky_shift * (1.0 - i as f32 / 40.0)).clamp(0.0, 1.0);
-            let shifted_idx = (pos * 31.0) as usize;
-            self.colors[i] = warmed.lerp(self.base_sky[shifted_idx], 0.35).to_quad();
+            self.colors[i] = warmed.lerp(sample_stops(&self.base_sky, pos), 0.35).to_quad();
         }
 
         // Clouds (32..64)
@@ -582,13 +592,9 @@ pub struct CycleRange {
     pub reverse: i32,
 }
 
-const BLEND_PRECISION: f32 = 100.0;
-
 #[inline]
 fn dfloat_mod(a: f32, b: f32) -> f32 {
-    let ai = (a * BLEND_PRECISION).floor() as i64;
-    let bi = (b * BLEND_PRECISION).floor().max(1.0) as i64;
-    (ai.rem_euclid(bi)) as f32 / BLEND_PRECISION
+    a.rem_euclid(b.max(1e-6))
 }
 
 fn reverse_colors(colors: &mut [Rgb], low: usize, high: usize) {
@@ -614,20 +620,20 @@ fn shift_colors(colors: &mut [Rgb], low: usize, high: usize, amount: f32) {
     }
 }
 
-/// BlendShift algorithm ported from jhuckaby/canvascycle `palette.js`:
-/// shifts by `floor(amount)`, then cross-fades each entry toward its neighbor
-/// by the fractional sub-step using `BLEND_PRECISION`.
+/// Smooth sub-step BlendShift: shifts by `floor(amount)`, then cross-fades
+/// each entry toward its neighbor using full-precision fractional phase and
+/// gamma-2.0 perceptual blending (eliminating quantization steps and brightness dips).
 fn blend_shift_colors(colors: &mut [Rgb], low: usize, high: usize, amount: f32) {
     if high <= low {
         return;
     }
     shift_colors(colors, low, high, amount);
-    let frac = ((amount - amount.floor()) * BLEND_PRECISION).floor() / BLEND_PRECISION;
+    let frac = (amount - amount.floor()).clamp(0.0, 1.0);
     let temp = colors[high];
     for j in (low..high).rev() {
-        colors[j + 1] = colors[j + 1].lerp(colors[j], frac);
+        colors[j + 1] = colors[j + 1].lerp_smooth(colors[j], frac);
     }
-    colors[low] = colors[low].lerp(temp, frac);
+    colors[low] = colors[low].lerp_smooth(temp, frac);
 }
 
 fn apply_procedural_cycle<const N: usize>(
@@ -733,8 +739,9 @@ fn load_canvas_cycle_json(
     stride: usize,
 ) -> Result<(Vec<u8>, CustomPaletteData), String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("Read JSON failed: {e}"))?;
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     let v: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("Invalid Canvas Cycle JSON: {e}"))?;
+        serde_json::from_str(raw).map_err(|e| format!("Invalid Canvas Cycle JSON: {e}"))?;
 
     let src_w = v
         .get("width")

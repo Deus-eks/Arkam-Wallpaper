@@ -79,6 +79,10 @@ Supported JSON shapes:
 1. Array format: `{ "symbols": [{ "symbol": "BTC", "price": 94250.0, "change_pct": 2.41 }] }`
 2. CoinGecko simple price format: `{ "bitcoin": { "usd": 94250.0, "usd_24h_change": 2.41 } }`
 3. Flat symbol map: `{ "BTC": { "price": 94250.0, "change_pct": 2.41 } }`
+4. Yahoo Finance v8 chart (lightweight, supports `{symbol}` placeholder):
+   - Single symbol: `https://query1.finance.yahoo.com/v8/finance/chart/AAPL?interval=1d&range=1d`
+   - Multi-symbol (up to 3 from `--symbols`): `https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range=1d`
+5. Yahoo Finance v7 quote: `https://query1.finance.yahoo.com/v7/finance/quote?symbols=AAPL,MSFT,^NSEI`
 
 To change defaults in code, edit `AppConfig::default()` in `src/config.rs`.
 

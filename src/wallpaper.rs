@@ -968,11 +968,26 @@ unsafe extern "system" fn wnd_proc(
             WM_TIMER => {
                 if wparam.0 == TIMER_CYCLE_ID && !state_ptr.is_null() {
                     let state = &mut *state_ptr;
-                    if !state.config.paused {
-                        state.tick_palette();
+                    let ticker_pulsing = state.config.show_ticker
+                        && state
+                            .ticker_data
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.updated_at)
+                            .map(|t| t.elapsed().as_millis() < 1100)
+                            .unwrap_or(false);
+                    if !state.config.paused || ticker_pulsing {
                         let hdc = GetDC(Some(hwnd));
                         if !hdc.0.is_null() {
-                            state.blit_full(hdc);
+                            if !state.config.paused {
+                                state.tick_palette();
+                            }
+                            if ticker_pulsing {
+                                state.refresh_ticker_only(hdc);
+                            }
+                            if !state.config.paused {
+                                state.blit_full(hdc);
+                            }
                             let _ = ReleaseDC(Some(hwnd), hdc);
                         }
                     }
