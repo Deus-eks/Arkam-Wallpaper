@@ -583,7 +583,7 @@ pub fn run(windowed: bool, open_settings_on_start: bool, mut config: AppConfig) 
 
     let frame_interval = Duration::from_millis(config.timer_interval_ms() as u64);
     let mut next_tick = Instant::now() + frame_interval;
-    let wl_fd = conn.as_raw_fd();
+    let wl_fd = conn.as_fd().as_raw_fd();
 
     loop {
         if SIGNAL_EXIT.load(Ordering::Acquire) || state.should_exit {
