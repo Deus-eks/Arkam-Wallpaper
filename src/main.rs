@@ -13,7 +13,7 @@ mod wallpaper;
 #[cfg(not(windows))]
 mod wayland;
 
-use config::{AppConfig, ScenePreset, parse_symbols, sanitize_url};
+use config::{AppConfig, ScenePreset, parse_symbols, parse_time_of_day, sanitize_url};
 
 fn main() {
     let mut windowed = false;
@@ -67,9 +67,22 @@ fn main() {
                     config.ticker_symbols = parse_symbols(&val);
                 }
             }
+            "--time" => {
+                if let Some(val) = args.next() {
+                    if let Some(secs) = parse_time_of_day(&val) {
+                        config.time_of_day = true;
+                        config.time_override_secs = Some(secs);
+                    } else {
+                        eprintln!("Invalid --time value (expected HH:MM): {val}");
+                    }
+                }
+            }
+            "--no-tod" => {
+                config.time_of_day = false;
+            }
             "--help" | "-h" => {
                 println!(
-                    "live_wallpaper [--windowed] [--settings] [--monitor N] [--scene dusk_lake|aurora_fjord|sunset_mesa|rainy_neon] [--image PATH] [--fps 4..15] [--ticker-url URL] [--ticker-interval SECS] [--symbols BTC,ETH,NIFTY]"
+                    "live_wallpaper [--windowed] [--settings] [--monitor N] [--scene dusk_lake|aurora_fjord|sunset_mesa|rainy_neon] [--image PATH] [--fps 4..15] [--time HH:MM] [--no-tod] [--ticker-url URL] [--ticker-interval SECS] [--symbols BTC,ETH,NIFTY]"
                 );
                 return;
             }

@@ -3,3 +3,5 @@
 *.log
 config.json
 /images/
+/images_worlds/
+/local/

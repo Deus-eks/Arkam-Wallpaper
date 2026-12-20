@@ -1,0 +1,43 @@
+# Live Wallpaper — Agent Handoff
+
+Pure-CPU Rust live wallpaper (Windows GDI / Linux Wayland `wl_shm`) using an 8-bit indexed framebuffer (`240` scene colors + `16` reserved UI colors `240..255`) and Mark Ferrari-style palette cycling.
+
+## Build & Test (Windows)
+
+Default MSVC `link.exe` is not installed; use the GNU toolchain:
+
+```powershell
+cargo +stable-x86_64-pc-windows-gnu test
+cargo +stable-x86_64-pc-windows-gnu build --release
+```
+
+Note: `target\release\live_wallpaper.exe` is locked while the wallpaper is running. Exit it first (tray menu -> Exit Wallpaper, or `Ctrl+Alt+Q`) before rebuilding release.
+
+## Module Map (`src/`)
+
+- `src/main.rs` — CLI parsing (`--windowed`, `--settings`, `--monitor`, `--scene`, `--image`, `--fps`, `--time HH:MM`, `--no-tod`, `--ticker-url`, `--ticker-interval`, `--symbols`) and platform backend dispatch.
+- `src/config.rs` — `ScenePreset`, `Corner`, `AppConfig` load/save (atomic JSON to `%APPDATA%\FerrariLiveWallpaper\config.json` on Windows, XDG on Unix), `sanitize()`, `parse_symbols()`, `parse_time_of_day()`, `sanitize_url()`. `time_override_secs` is transient (not saved).
+- `src/palette.rs` — 256-entry `RgbQuad` palette engine:
+  - Reserved UI slice `idx::PANEL_BG..` (`240..255`).
+  - Procedural scene generation (`generate_scene`) and per-preset 24-hour keyframe ramps (`DUSK_LAKE_TOD`, `AURORA_TOD`, `MESA_TOD`, `NEON_TOD`).
+  - Canvas Cycle JSON loader (`load_canvas_cycle_json`): supports flat `{ width, height, colors, cycles, pixels }` and Living Worlds `{ base: {...}, palettes: {...}, timeline: {...} }`.
+  - Raster image loader (`load_and_quantize_image`): cover-fit + Bayer dither to 6x8x5 (240) palette via WIC (Windows) or `image` crate (Unix).
+  - Palette cycling: `shift_colors` / `blend_shift_colors` (sub-step gamma-2.0 BlendShift) and reverse modes `0..=5`.
+  - Time-of-day: `timeline_bracket()` over `[0, 86400)` with midnight wrap-around; `AtmosphericGrade` for single-snapshot JSON / static images without embedded `palettes`/`timeline`.
+- `src/render.rs` — Platform-agnostic `SceneState`, `SavedPatch` dirty-rect restore, `effective_tod_secs()`, ticker/media pane layout & drawing, `render_xrgb8888`.
+- `src/wallpaper.rs` — Windows backend (Win11 24H2+ `Progman` child behind `SHELLDLL_DefView`, classic `WorkerW`, or `--windowed`), tray icon, hotkeys (`Ctrl+Alt+S` settings, `Ctrl+Alt+Q` exit), `WM_TIMER` cycle loop, `WM_APP_CONFIG_CHANGED`.
+- `src/settings.rs` — Native Win32 Customize window with interactive drag preview, scene dropdown (auto-discovers `images/`), FPS/Speed/Monitor, BlendShift, Pause, Time-of-Day checkbox/preview dropdown/live clock, ticker config.
+- `src/ticker.rs` — Background polling thread (Yahoo Finance v8/v7, CoinGecko, generic JSON, or MOCK fallback), plus `local_time_hms()` and `local_secs_since_midnight()`.
+- `src/media.rs` — Windows GSMTC / Linux MPRIS2 (`playerctl --follow`) now-playing + 64x64 album art quantization into `248..255`.
+- `src/font.rs` — 5x7 ASCII pixel font + Unicode fallback (GDI on Windows, ASCII map on Linux).
+- `src/wayland.rs` — Linux `wlr-layer-shell` (`Layer::Background`) / `xdg-shell` backend.
+
+## Assets (`images/`)
+
+21 single-snapshot Mark Ferrari Canvas Cycle `.json` files (only `filename`, `width`, `height`, `colors`, `cycles`, `pixels` — **no** embedded `palettes` or `timeline`).
+
+## Time-of-Day Status
+
+- **Procedural presets**: 8 hand-crafted 24-hour keyframe palettes interpolated smoothly (separate ramps for sky, clouds, aurora, water, sun/moon, ridge, star visibility).
+- **Embedded `{ base, palettes, timeline }` JSON**: authentic Living Worlds linear interpolation between keyframe palettes.
+- **Single-snapshot JSON (`images/*.json`) & static images**: `AtmosphericGrade` (luminance-aware gain, shadow tint, scotopic desaturation, emissive highlight protection). This is a global color-grading shift, not scene-specific time events/palettes.

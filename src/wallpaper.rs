@@ -232,6 +232,11 @@ impl AppState {
         self.bmi.colors = self.scene.palette.colors;
     }
 
+    fn refresh_tod_now(&mut self) {
+        self.scene.refresh_tod_now(&self.config);
+        self.bmi.colors = self.scene.palette.colors;
+    }
+
     fn restart_ticker_nonblocking(&mut self) {
         if let Some(old) = self.ticker_handle.take() {
             old.stop_nonblocking();
@@ -1065,6 +1070,12 @@ unsafe extern "system" fn wnd_proc(
                     }
                     if (flags & FLAG_REFRESH_TIMER) != 0 {
                         state.sync_timer();
+                        state.refresh_tod_now();
+                        let hdc = GetDC(Some(hwnd));
+                        if !hdc.0.is_null() {
+                            state.blit_full(hdc);
+                            let _ = ReleaseDC(Some(hwnd), hdc);
+                        }
                     }
                     if (flags & FLAG_TICKER) != 0 {
                         state.restart_ticker_nonblocking();

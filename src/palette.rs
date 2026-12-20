@@ -2,6 +2,699 @@ use std::path::Path;
 
 use crate::config::ScenePreset;
 
+pub const SECS_PER_DAY: f32 = 86_400.0;
+
+/// Returns a short phase name for the given seconds-since-midnight timestamp.
+pub fn day_phase_label(secs: f32) -> &'static str {
+    let h = secs.rem_euclid(SECS_PER_DAY) / 3600.0;
+    if h < 4.5 {
+        "Night"
+    } else if h < 6.0 {
+        "Pre-Dawn"
+    } else if h < 8.0 {
+        "Dawn"
+    } else if h < 11.0 {
+        "Morning"
+    } else if h < 14.5 {
+        "Noon"
+    } else if h < 17.0 {
+        "Afternoon"
+    } else if h < 18.75 {
+        "Sunset"
+    } else if h < 20.5 {
+        "Dusk"
+    } else {
+        "Night"
+    }
+}
+
+/// Finds the surrounding timeline entries over `[0, 86400)` with midnight wrap-around,
+/// mirroring `setTimeOfDayPalette()` in effectgames.com/demos/worlds/main.js.
+fn timeline_bracket<T>(stops: &[(f32, T)], secs: f32, smooth: bool) -> (usize, usize, f32) {
+    let n = stops.len();
+    if n <= 1 {
+        return (0, 0, 0.0);
+    }
+    let cur = secs.rem_euclid(SECS_PER_DAY);
+    let after_idx = stops.iter().position(|(off, _)| *off > cur).unwrap_or(0);
+    let before_idx = if after_idx == 0 { n - 1 } else { after_idx - 1 };
+
+    let mut before_off = stops[before_idx].0;
+    let mut after_off = stops[after_idx].0;
+    if before_off > cur {
+        before_off -= SECS_PER_DAY;
+    }
+    if after_off < cur {
+        after_off += SECS_PER_DAY;
+    }
+    let span = after_off - before_off;
+    if span <= 1e-4 {
+        return (before_idx, after_idx, 0.0);
+    }
+    let t = ((cur - before_off) / span).clamp(0.0, 1.0);
+    let eased = if smooth { t * t * (3.0 - 2.0 * t) } else { t };
+    (before_idx, after_idx, eased)
+}
+
+#[derive(Clone, Copy)]
+struct PresetTodFrame {
+    sky: [Rgb; 6],
+    clouds: [Rgb; 6],
+    aurora: [Rgb; 6],
+    water: [Rgb; 6],
+    sun: [Rgb; 4],
+    ridge: [Rgb; 4],
+    star_color: Rgb,
+    star_vis: f32,
+}
+
+impl PresetTodFrame {
+    fn lerp(self, other: Self, t: f32) -> Self {
+        let lerp6 = |a: [Rgb; 6], b: [Rgb; 6]| -> [Rgb; 6] {
+            [
+                a[0].lerp(b[0], t),
+                a[1].lerp(b[1], t),
+                a[2].lerp(b[2], t),
+                a[3].lerp(b[3], t),
+                a[4].lerp(b[4], t),
+                a[5].lerp(b[5], t),
+            ]
+        };
+        let lerp4 = |a: [Rgb; 4], b: [Rgb; 4]| -> [Rgb; 4] {
+            [
+                a[0].lerp(b[0], t),
+                a[1].lerp(b[1], t),
+                a[2].lerp(b[2], t),
+                a[3].lerp(b[3], t),
+            ]
+        };
+        Self {
+            sky: lerp6(self.sky, other.sky),
+            clouds: lerp6(self.clouds, other.clouds),
+            aurora: lerp6(self.aurora, other.aurora),
+            water: lerp6(self.water, other.water),
+            sun: lerp4(self.sun, other.sun),
+            ridge: lerp4(self.ridge, other.ridge),
+            star_color: self.star_color.lerp(other.star_color, t),
+            star_vis: self.star_vis + (other.star_vis - self.star_vis) * t,
+        }
+    }
+}
+
+const fn hr(h: f32) -> f32 {
+    h * 3600.0
+}
+
+fn preset_tod_timeline(preset: ScenePreset) -> &'static [(f32, PresetTodFrame)] {
+    match preset {
+        ScenePreset::AuroraFjord => &AURORA_TOD,
+        ScenePreset::SunsetMesa => &MESA_TOD,
+        ScenePreset::RainyNeon => &NEON_TOD,
+        ScenePreset::DuskLake | ScenePreset::CustomImage => &DUSK_LAKE_TOD,
+    }
+}
+
+// Hand-crafted 24-hour keyframe palettes inspired by Mark Ferrari's Living Worlds.
+const DUSK_LAKE_TOD: [(f32, PresetTodFrame); 8] = [
+    (
+        hr(0.0),
+        PresetTodFrame {
+            sky: [Rgb::new(4, 7, 18), Rgb::new(7, 12, 30), Rgb::new(11, 18, 42), Rgb::new(16, 26, 56), Rgb::new(22, 36, 68), Rgb::new(28, 46, 82)],
+            clouds: [Rgb::new(12, 18, 36), Rgb::new(18, 28, 52), Rgb::new(28, 40, 68), Rgb::new(40, 56, 88), Rgb::new(26, 38, 66), Rgb::new(14, 22, 42)],
+            aurora: [Rgb::new(8, 16, 36), Rgb::new(14, 34, 62), Rgb::new(24, 64, 92), Rgb::new(42, 98, 118), Rgb::new(34, 74, 102), Rgb::new(14, 24, 48)],
+            water: [Rgb::new(4, 10, 24), Rgb::new(8, 18, 38), Rgb::new(14, 30, 58), Rgb::new(24, 48, 82), Rgb::new(34, 64, 96), Rgb::new(12, 24, 48)],
+            sun: [Rgb::new(120, 146, 188), Rgb::new(178, 202, 232), Rgb::new(226, 238, 250), Rgb::new(164, 190, 224)],
+            ridge: [Rgb::new(18, 24, 44), Rgb::new(12, 17, 34), Rgb::new(8, 11, 24), Rgb::new(4, 6, 15)],
+            star_color: Rgb::new(238, 244, 255),
+            star_vis: 1.0,
+        },
+    ),
+    (
+        hr(4.75),
+        PresetTodFrame {
+            sky: [Rgb::new(8, 12, 30), Rgb::new(18, 22, 50), Rgb::new(36, 32, 72), Rgb::new(66, 48, 88), Rgb::new(104, 66, 98), Rgb::new(138, 86, 102)],
+            clouds: [Rgb::new(28, 28, 54), Rgb::new(48, 42, 74), Rgb::new(86, 60, 88), Rgb::new(128, 82, 98), Rgb::new(92, 62, 86), Rgb::new(42, 38, 66)],
+            aurora: [Rgb::new(18, 24, 52), Rgb::new(32, 46, 78), Rgb::new(56, 78, 108), Rgb::new(92, 104, 126), Rgb::new(66, 68, 104), Rgb::new(28, 34, 64)],
+            water: [Rgb::new(8, 16, 38), Rgb::new(16, 28, 58), Rgb::new(32, 46, 78), Rgb::new(58, 64, 92), Rgb::new(86, 72, 96), Rgb::new(24, 34, 62)],
+            sun: [Rgb::new(146, 108, 124), Rgb::new(196, 138, 126), Rgb::new(238, 186, 152), Rgb::new(184, 126, 122)],
+            ridge: [Rgb::new(34, 30, 56), Rgb::new(24, 22, 44), Rgb::new(16, 16, 32), Rgb::new(10, 10, 22)],
+            star_color: Rgb::new(236, 232, 248),
+            star_vis: 0.65,
+        },
+    ),
+    (
+        hr(6.25),
+        PresetTodFrame {
+            sky: [Rgb::new(28, 48, 98), Rgb::new(54, 72, 126), Rgb::new(108, 94, 136), Rgb::new(178, 118, 124), Rgb::new(232, 158, 118), Rgb::new(252, 206, 152)],
+            clouds: [Rgb::new(124, 94, 118), Rgb::new(182, 124, 122), Rgb::new(234, 164, 134), Rgb::new(252, 212, 164), Rgb::new(222, 148, 128), Rgb::new(136, 104, 128)],
+            aurora: [Rgb::new(54, 78, 126), Rgb::new(98, 118, 156), Rgb::new(158, 156, 178), Rgb::new(212, 182, 168), Rgb::new(168, 146, 166), Rgb::new(76, 98, 142)],
+            water: [Rgb::new(22, 46, 86), Rgb::new(38, 72, 118), Rgb::new(72, 104, 142), Rgb::new(138, 128, 146), Rgb::new(212, 158, 126), Rgb::new(52, 82, 122)],
+            sun: [Rgb::new(228, 144, 102), Rgb::new(250, 194, 126), Rgb::new(255, 242, 204), Rgb::new(244, 182, 118)],
+            ridge: [Rgb::new(66, 62, 92), Rgb::new(48, 44, 72), Rgb::new(32, 30, 52), Rgb::new(20, 20, 36)],
+            star_color: Rgb::new(248, 236, 224),
+            star_vis: 0.12,
+        },
+    ),
+    (
+        hr(9.0),
+        PresetTodFrame {
+            sky: [Rgb::new(44, 104, 186), Rgb::new(66, 130, 206), Rgb::new(96, 158, 222), Rgb::new(132, 186, 236), Rgb::new(174, 212, 244), Rgb::new(218, 236, 250)],
+            clouds: [Rgb::new(186, 206, 228), Rgb::new(218, 232, 244), Rgb::new(246, 248, 252), Rgb::new(252, 248, 240), Rgb::new(226, 236, 246), Rgb::new(192, 210, 230)],
+            aurora: [Rgb::new(82, 146, 212), Rgb::new(112, 174, 228), Rgb::new(146, 198, 238), Rgb::new(174, 214, 244), Rgb::new(136, 190, 234), Rgb::new(96, 158, 218)],
+            water: [Rgb::new(24, 76, 138), Rgb::new(36, 102, 166), Rgb::new(58, 134, 192), Rgb::new(96, 166, 212), Rgb::new(152, 202, 228), Rgb::new(42, 108, 172)],
+            sun: [Rgb::new(252, 224, 154), Rgb::new(255, 242, 198), Rgb::new(255, 254, 236), Rgb::new(254, 238, 184)],
+            ridge: [Rgb::new(84, 114, 148), Rgb::new(62, 88, 122), Rgb::new(42, 64, 92), Rgb::new(28, 44, 68)],
+            star_color: Rgb::new(218, 236, 250),
+            star_vis: 0.0,
+        },
+    ),
+    (
+        hr(13.0),
+        PresetTodFrame {
+            sky: [Rgb::new(32, 96, 192), Rgb::new(54, 126, 214), Rgb::new(86, 156, 230), Rgb::new(124, 188, 242), Rgb::new(168, 216, 250), Rgb::new(214, 238, 254)],
+            clouds: [Rgb::new(202, 220, 238), Rgb::new(232, 242, 250), Rgb::new(254, 254, 255), Rgb::new(255, 252, 244), Rgb::new(238, 246, 252), Rgb::new(206, 222, 240)],
+            aurora: [Rgb::new(72, 144, 220), Rgb::new(102, 174, 234), Rgb::new(138, 198, 244), Rgb::new(168, 216, 250), Rgb::new(128, 190, 238), Rgb::new(88, 158, 226)],
+            water: [Rgb::new(18, 80, 152), Rgb::new(30, 108, 178), Rgb::new(52, 142, 206), Rgb::new(88, 176, 226), Rgb::new(144, 208, 238), Rgb::new(36, 114, 184)],
+            sun: [Rgb::new(255, 234, 168), Rgb::new(255, 248, 212), Rgb::new(255, 255, 244), Rgb::new(255, 246, 204)],
+            ridge: [Rgb::new(78, 114, 152), Rgb::new(56, 86, 122), Rgb::new(38, 62, 92), Rgb::new(24, 42, 66)],
+            star_color: Rgb::new(214, 238, 254),
+            star_vis: 0.0,
+        },
+    ),
+    (
+        hr(16.0),
+        PresetTodFrame {
+            sky: [Rgb::new(42, 86, 162), Rgb::new(68, 112, 182), Rgb::new(108, 138, 194), Rgb::new(158, 164, 192), Rgb::new(214, 188, 174), Rgb::new(246, 212, 168)],
+            clouds: [Rgb::new(178, 178, 202), Rgb::new(218, 198, 198), Rgb::new(248, 226, 200), Rgb::new(255, 238, 206), Rgb::new(232, 208, 194), Rgb::new(186, 180, 198)],
+            aurora: [Rgb::new(76, 120, 182), Rgb::new(112, 144, 196), Rgb::new(158, 168, 202), Rgb::new(196, 184, 192), Rgb::new(152, 156, 192), Rgb::new(92, 130, 186)],
+            water: [Rgb::new(22, 62, 118), Rgb::new(38, 86, 142), Rgb::new(68, 114, 164), Rgb::new(118, 144, 176), Rgb::new(186, 174, 164), Rgb::new(46, 92, 144)],
+            sun: [Rgb::new(250, 202, 124), Rgb::new(255, 228, 162), Rgb::new(255, 248, 218), Rgb::new(252, 218, 146)],
+            ridge: [Rgb::new(76, 86, 118), Rgb::new(56, 64, 94), Rgb::new(38, 44, 68), Rgb::new(24, 30, 48)],
+            star_color: Rgb::new(246, 212, 168),
+            star_vis: 0.0,
+        },
+    ),
+    (
+        hr(18.25),
+        PresetTodFrame {
+            sky: [Rgb::new(18, 22, 56), Rgb::new(36, 36, 88), Rgb::new(78, 48, 112), Rgb::new(138, 72, 114), Rgb::new(198, 106, 98), Rgb::new(242, 156, 94)],
+            clouds: [Rgb::new(54, 46, 90), Rgb::new(102, 66, 110), Rgb::new(172, 98, 114), Rgb::new(234, 146, 112), Rgb::new(248, 182, 128), Rgb::new(112, 70, 108)],
+            aurora: [Rgb::new(22, 34, 72), Rgb::new(34, 74, 108), Rgb::new(56, 128, 136), Rgb::new(98, 168, 152), Rgb::new(68, 118, 142), Rgb::new(32, 46, 88)],
+            water: [Rgb::new(10, 22, 52), Rgb::new(18, 38, 76), Rgb::new(34, 64, 110), Rgb::new(72, 98, 132), Rgb::new(124, 108, 126), Rgb::new(26, 46, 84)],
+            sun: [Rgb::new(192, 98, 78), Rgb::new(238, 154, 88), Rgb::new(255, 236, 182), Rgb::new(234, 148, 86)],
+            ridge: [Rgb::new(52, 42, 76), Rgb::new(36, 30, 58), Rgb::new(22, 20, 42), Rgb::new(12, 12, 28)],
+            star_color: Rgb::new(244, 236, 224),
+            star_vis: 0.25,
+        },
+    ),
+    (
+        hr(20.25),
+        PresetTodFrame {
+            sky: [Rgb::new(7, 11, 28), Rgb::new(12, 18, 46), Rgb::new(22, 26, 62), Rgb::new(36, 36, 82), Rgb::new(54, 46, 94), Rgb::new(74, 58, 104)],
+            clouds: [Rgb::new(20, 26, 52), Rgb::new(34, 38, 72), Rgb::new(56, 52, 90), Rgb::new(82, 66, 104), Rgb::new(52, 48, 84), Rgb::new(26, 30, 58)],
+            aurora: [Rgb::new(12, 22, 48), Rgb::new(20, 46, 78), Rgb::new(34, 86, 112), Rgb::new(62, 132, 138), Rgb::new(48, 96, 122), Rgb::new(20, 32, 62)],
+            water: [Rgb::new(6, 14, 34), Rgb::new(12, 24, 52), Rgb::new(20, 38, 74), Rgb::new(34, 58, 96), Rgb::new(56, 66, 104), Rgb::new(16, 30, 62)],
+            sun: [Rgb::new(128, 132, 174), Rgb::new(178, 186, 220), Rgb::new(228, 232, 248), Rgb::new(162, 172, 212)],
+            ridge: [Rgb::new(24, 28, 52), Rgb::new(16, 20, 40), Rgb::new(11, 14, 28), Rgb::new(6, 8, 18)],
+            star_color: Rgb::new(238, 242, 255),
+            star_vis: 0.85,
+        },
+    ),
+];
+
+const AURORA_TOD: [(f32, PresetTodFrame); 8] = [
+    (
+        hr(0.0),
+        PresetTodFrame {
+            sky: [Rgb::new(4, 8, 18), Rgb::new(7, 15, 32), Rgb::new(10, 26, 48), Rgb::new(14, 40, 62), Rgb::new(20, 56, 76), Rgb::new(30, 74, 90)],
+            clouds: [Rgb::new(10, 24, 44), Rgb::new(16, 44, 68), Rgb::new(24, 80, 90), Rgb::new(40, 118, 112), Rgb::new(26, 64, 84), Rgb::new(14, 32, 54)],
+            aurora: [Rgb::new(10, 24, 44), Rgb::new(20, 78, 86), Rgb::new(40, 168, 128), Rgb::new(84, 238, 168), Rgb::new(118, 248, 204), Rgb::new(86, 132, 212)],
+            water: [Rgb::new(4, 12, 26), Rgb::new(8, 22, 40), Rgb::new(14, 42, 62), Rgb::new(24, 82, 92), Rgb::new(48, 136, 118), Rgb::new(18, 40, 66)],
+            sun: [Rgb::new(56, 108, 144), Rgb::new(112, 162, 198), Rgb::new(218, 242, 252), Rgb::new(138, 184, 214)],
+            ridge: [Rgb::new(16, 30, 48), Rgb::new(10, 22, 38), Rgb::new(6, 14, 26), Rgb::new(4, 9, 18)],
+            star_color: Rgb::new(224, 246, 255),
+            star_vis: 1.0,
+        },
+    ),
+    (
+        hr(4.75),
+        PresetTodFrame {
+            sky: [Rgb::new(8, 14, 30), Rgb::new(14, 26, 48), Rgb::new(24, 44, 70), Rgb::new(42, 64, 88), Rgb::new(74, 84, 106), Rgb::new(118, 102, 118)],
+            clouds: [Rgb::new(22, 38, 62), Rgb::new(36, 62, 86), Rgb::new(62, 96, 112), Rgb::new(98, 128, 134), Rgb::new(72, 86, 110), Rgb::new(34, 48, 76)],
+            aurora: [Rgb::new(16, 36, 62), Rgb::new(28, 86, 104), Rgb::new(52, 152, 142), Rgb::new(88, 204, 174), Rgb::new(104, 178, 198), Rgb::new(64, 96, 156)],
+            water: [Rgb::new(8, 20, 40), Rgb::new(14, 36, 60), Rgb::new(24, 60, 84), Rgb::new(44, 92, 108), Rgb::new(74, 118, 126), Rgb::new(28, 52, 78)],
+            sun: [Rgb::new(112, 138, 168), Rgb::new(168, 188, 208), Rgb::new(228, 236, 246), Rgb::new(152, 176, 198)],
+            ridge: [Rgb::new(28, 42, 64), Rgb::new(20, 32, 52), Rgb::new(13, 22, 38), Rgb::new(8, 14, 26)],
+            star_color: Rgb::new(224, 240, 255),
+            star_vis: 0.6,
+        },
+    ),
+    (
+        hr(6.5),
+        PresetTodFrame {
+            sky: [Rgb::new(26, 58, 96), Rgb::new(44, 82, 124), Rgb::new(78, 112, 148), Rgb::new(126, 142, 164), Rgb::new(186, 168, 168), Rgb::new(236, 198, 176)],
+            clouds: [Rgb::new(112, 132, 158), Rgb::new(156, 166, 184), Rgb::new(208, 198, 196), Rgb::new(244, 222, 204), Rgb::new(196, 186, 190), Rgb::new(128, 142, 168)],
+            aurora: [Rgb::new(44, 94, 134), Rgb::new(72, 138, 166), Rgb::new(108, 178, 188), Rgb::new(154, 206, 204), Rgb::new(128, 178, 194), Rgb::new(76, 124, 162)],
+            water: [Rgb::new(20, 56, 92), Rgb::new(34, 84, 122), Rgb::new(56, 118, 152), Rgb::new(98, 148, 172), Rgb::new(164, 178, 182), Rgb::new(48, 98, 134)],
+            sun: [Rgb::new(212, 178, 158), Rgb::new(240, 214, 186), Rgb::new(254, 246, 230), Rgb::new(232, 208, 182)],
+            ridge: [Rgb::new(62, 82, 108), Rgb::new(46, 62, 88), Rgb::new(30, 44, 66), Rgb::new(18, 28, 46)],
+            star_color: Rgb::new(236, 244, 250),
+            star_vis: 0.08,
+        },
+    ),
+    (
+        hr(9.5),
+        PresetTodFrame {
+            sky: [Rgb::new(36, 96, 158), Rgb::new(58, 124, 182), Rgb::new(88, 154, 204), Rgb::new(126, 186, 222), Rgb::new(168, 214, 236), Rgb::new(212, 238, 248)],
+            clouds: [Rgb::new(184, 210, 228), Rgb::new(216, 234, 244), Rgb::new(244, 250, 252), Rgb::new(250, 252, 250), Rgb::new(226, 238, 246), Rgb::new(190, 214, 232)],
+            aurora: [Rgb::new(64, 144, 186), Rgb::new(94, 178, 204), Rgb::new(132, 208, 218), Rgb::new(164, 226, 232), Rgb::new(126, 198, 214), Rgb::new(82, 158, 194)],
+            water: [Rgb::new(18, 76, 118), Rgb::new(28, 106, 148), Rgb::new(44, 142, 174), Rgb::new(78, 178, 198), Rgb::new(134, 212, 224), Rgb::new(34, 114, 154)],
+            sun: [Rgb::new(228, 242, 250), Rgb::new(244, 250, 254), Rgb::new(255, 255, 252), Rgb::new(240, 248, 252)],
+            ridge: [Rgb::new(68, 106, 134), Rgb::new(50, 82, 108), Rgb::new(34, 58, 82), Rgb::new(20, 38, 58)],
+            star_color: Rgb::new(212, 238, 248),
+            star_vis: 0.0,
+        },
+    ),
+    (
+        hr(13.0),
+        PresetTodFrame {
+            sky: [Rgb::new(28, 92, 164), Rgb::new(50, 122, 190), Rgb::new(82, 156, 214), Rgb::new(120, 190, 232), Rgb::new(164, 218, 244), Rgb::new(210, 240, 252)],
+            clouds: [Rgb::new(196, 220, 236), Rgb::new(228, 242, 250), Rgb::new(252, 255, 255), Rgb::new(254, 254, 250), Rgb::new(236, 246, 252), Rgb::new(202, 224, 238)],
+            aurora: [Rgb::new(58, 142, 192), Rgb::new(88, 178, 210), Rgb::new(126, 212, 224), Rgb::new(158, 230, 236), Rgb::new(120, 200, 220), Rgb::new(76, 158, 200)],
+            water: [Rgb::new(14, 78, 126), Rgb::new(24, 110, 156), Rgb::new(40, 148, 182), Rgb::new(74, 186, 206), Rgb::new(132, 218, 228), Rgb::new(30, 118, 162)],
+            sun: [Rgb::new(238, 246, 252), Rgb::new(250, 254, 255), Rgb::new(255, 255, 254), Rgb::new(246, 252, 254)],
+            ridge: [Rgb::new(62, 102, 134), Rgb::new(44, 78, 106), Rgb::new(30, 56, 80), Rgb::new(18, 36, 56)],
+            star_color: Rgb::new(210, 240, 252),
+            star_vis: 0.0,
+        },
+    ),
+    (
+        hr(16.0),
+        PresetTodFrame {
+            sky: [Rgb::new(28, 72, 124), Rgb::new(48, 98, 152), Rgb::new(80, 126, 172), Rgb::new(122, 154, 186), Rgb::new(172, 178, 192), Rgb::new(218, 198, 188)],
+            clouds: [Rgb::new(156, 176, 198), Rgb::new(192, 198, 212), Rgb::new(228, 222, 216), Rgb::new(244, 228, 212), Rgb::new(208, 202, 208), Rgb::new(164, 180, 198)],
+            aurora: [Rgb::new(48, 114, 150), Rgb::new(72, 156, 174), Rgb::new(104, 194, 192), Rgb::new(146, 218, 206), Rgb::new(112, 178, 194), Rgb::new(64, 132, 166)],
+            water: [Rgb::new(14, 56, 94), Rgb::new(26, 84, 122), Rgb::new(46, 116, 148), Rgb::new(84, 152, 172), Rgb::new(138, 178, 186), Rgb::new(34, 92, 128)],
+            sun: [Rgb::new(214, 206, 196), Rgb::new(242, 232, 214), Rgb::new(255, 250, 238), Rgb::new(236, 224, 206)],
+            ridge: [Rgb::new(54, 80, 108), Rgb::new(38, 60, 86), Rgb::new(26, 42, 64), Rgb::new(16, 28, 44)],
+            star_color: Rgb::new(226, 240, 252),
+            star_vis: 0.0,
+        },
+    ),
+    (
+        hr(18.5),
+        PresetTodFrame {
+            sky: [Rgb::new(10, 24, 52), Rgb::new(18, 38, 72), Rgb::new(32, 54, 88), Rgb::new(64, 76, 106), Rgb::new(118, 96, 116), Rgb::new(172, 118, 118)],
+            clouds: [Rgb::new(26, 44, 74), Rgb::new(48, 74, 98), Rgb::new(84, 112, 122), Rgb::new(138, 132, 132), Rgb::new(102, 88, 112), Rgb::new(42, 54, 84)],
+            aurora: [Rgb::new(14, 34, 62), Rgb::new(24, 84, 102), Rgb::new(46, 166, 138), Rgb::new(86, 226, 174), Rgb::new(108, 206, 206), Rgb::new(78, 112, 186)],
+            water: [Rgb::new(8, 22, 46), Rgb::new(14, 42, 68), Rgb::new(26, 74, 94), Rgb::new(52, 112, 122), Rgb::new(88, 128, 134), Rgb::new(24, 54, 82)],
+            sun: [Rgb::new(152, 138, 158), Rgb::new(204, 176, 176), Rgb::new(246, 232, 222), Rgb::new(184, 164, 174)],
+            ridge: [Rgb::new(32, 44, 68), Rgb::new(22, 32, 52), Rgb::new(14, 22, 38), Rgb::new(8, 14, 26)],
+            star_color: Rgb::new(226, 244, 255),
+            star_vis: 0.45,
+        },
+    ),
+    (
+        hr(20.5),
+        PresetTodFrame {
+            sky: [Rgb::new(6, 12, 28), Rgb::new(10, 22, 44), Rgb::new(14, 34, 60), Rgb::new(20, 50, 74), Rgb::new(28, 66, 88), Rgb::new(38, 84, 100)],
+            clouds: [Rgb::new(14, 28, 52), Rgb::new(22, 50, 76), Rgb::new(32, 88, 98), Rgb::new(48, 126, 120), Rgb::new(30, 70, 90), Rgb::new(16, 36, 62)],
+            aurora: [Rgb::new(12, 26, 48), Rgb::new(22, 78, 88), Rgb::new(38, 162, 126), Rgb::new(78, 234, 164), Rgb::new(120, 246, 200), Rgb::new(98, 122, 210)],
+            water: [Rgb::new(6, 16, 32), Rgb::new(10, 28, 48), Rgb::new(16, 48, 70), Rgb::new(26, 86, 98), Rgb::new(52, 142, 124), Rgb::new(20, 44, 72)],
+            sun: [Rgb::new(62, 106, 142), Rgb::new(118, 164, 198), Rgb::new(224, 242, 252), Rgb::new(138, 182, 212)],
+            ridge: [Rgb::new(20, 36, 56), Rgb::new(13, 26, 44), Rgb::new(8, 18, 32), Rgb::new(5, 11, 22)],
+            star_color: Rgb::new(226, 246, 255),
+            star_vis: 0.9,
+        },
+    ),
+];
+
+const MESA_TOD: [(f32, PresetTodFrame); 8] = [
+    (
+        hr(0.0),
+        PresetTodFrame {
+            sky: [Rgb::new(10, 7, 22), Rgb::new(18, 12, 34), Rgb::new(28, 18, 46), Rgb::new(40, 24, 54), Rgb::new(54, 30, 58), Rgb::new(68, 38, 62)],
+            clouds: [Rgb::new(28, 18, 40), Rgb::new(44, 26, 50), Rgb::new(64, 36, 58), Rgb::new(86, 48, 68), Rgb::new(56, 32, 54), Rgb::new(34, 22, 44)],
+            aurora: [Rgb::new(24, 16, 38), Rgb::new(42, 26, 54), Rgb::new(66, 38, 68), Rgb::new(92, 54, 78), Rgb::new(62, 36, 62), Rgb::new(30, 20, 44)],
+            water: [Rgb::new(10, 8, 18), Rgb::new(18, 14, 28), Rgb::new(30, 20, 38), Rgb::new(46, 28, 48), Rgb::new(64, 38, 56), Rgb::new(22, 16, 32)],
+            sun: [Rgb::new(146, 124, 152), Rgb::new(196, 174, 198), Rgb::new(242, 228, 242), Rgb::new(182, 158, 186)],
+            ridge: [Rgb::new(38, 20, 34), Rgb::new(26, 14, 24), Rgb::new(16, 9, 18), Rgb::new(9, 5, 12)],
+            star_color: Rgb::new(255, 236, 212),
+            star_vis: 1.0,
+        },
+    ),
+    (
+        hr(5.0),
+        PresetTodFrame {
+            sky: [Rgb::new(22, 14, 42), Rgb::new(48, 24, 58), Rgb::new(92, 42, 68), Rgb::new(142, 68, 72), Rgb::new(192, 102, 72), Rgb::new(232, 146, 86)],
+            clouds: [Rgb::new(58, 32, 58), Rgb::new(106, 52, 68), Rgb::new(168, 84, 74), Rgb::new(226, 134, 88), Rgb::new(178, 96, 78), Rgb::new(82, 46, 68)],
+            aurora: [Rgb::new(54, 28, 58), Rgb::new(96, 48, 72), Rgb::new(148, 82, 78), Rgb::new(196, 118, 88), Rgb::new(142, 76, 76), Rgb::new(68, 38, 64)],
+            water: [Rgb::new(22, 16, 32), Rgb::new(44, 26, 44), Rgb::new(82, 44, 52), Rgb::new(134, 72, 62), Rgb::new(186, 108, 74), Rgb::new(56, 32, 48)],
+            sun: [Rgb::new(198, 106, 74), Rgb::new(238, 158, 92), Rgb::new(255, 224, 162), Rgb::new(226, 142, 86)],
+            ridge: [Rgb::new(72, 34, 44), Rgb::new(52, 24, 34), Rgb::new(34, 16, 26), Rgb::new(18, 9, 16)],
+            star_color: Rgb::new(255, 232, 206),
+            star_vis: 0.45,
+        },
+    ),
+    (
+        hr(7.0),
+        PresetTodFrame {
+            sky: [Rgb::new(46, 84, 148), Rgb::new(78, 114, 168), Rgb::new(124, 144, 178), Rgb::new(176, 168, 172), Rgb::new(224, 192, 152), Rgb::new(250, 218, 148)],
+            clouds: [Rgb::new(172, 152, 158), Rgb::new(212, 178, 164), Rgb::new(244, 212, 176), Rgb::new(254, 232, 194), Rgb::new(226, 192, 168), Rgb::new(182, 158, 162)],
+            aurora: [Rgb::new(98, 124, 168), Rgb::new(142, 152, 178), Rgb::new(188, 178, 176), Rgb::new(224, 198, 166), Rgb::new(176, 164, 172), Rgb::new(112, 134, 170)],
+            water: [Rgb::new(48, 64, 96), Rgb::new(82, 86, 112), Rgb::new(128, 108, 118), Rgb::new(178, 134, 118), Rgb::new(222, 168, 124), Rgb::new(94, 94, 114)],
+            sun: [Rgb::new(244, 194, 118), Rgb::new(254, 226, 158), Rgb::new(255, 250, 218), Rgb::new(248, 214, 142)],
+            ridge: [Rgb::new(132, 78, 56), Rgb::new(102, 58, 44), Rgb::new(72, 42, 34), Rgb::new(46, 26, 22)],
+            star_color: Rgb::new(250, 224, 186),
+            star_vis: 0.0,
+        },
+    ),
+    (
+        hr(12.5),
+        PresetTodFrame {
+            sky: [Rgb::new(42, 106, 188), Rgb::new(72, 136, 210), Rgb::new(112, 166, 226), Rgb::new(158, 196, 236), Rgb::new(204, 222, 240), Rgb::new(242, 236, 216)],
+            clouds: [Rgb::new(212, 218, 226), Rgb::new(236, 238, 240), Rgb::new(255, 252, 244), Rgb::new(255, 246, 228), Rgb::new(240, 236, 232), Rgb::new(216, 220, 226)],
+            aurora: [Rgb::new(92, 148, 214), Rgb::new(132, 178, 228), Rgb::new(172, 204, 236), Rgb::new(206, 220, 236), Rgb::new(164, 196, 230), Rgb::new(110, 160, 218)],
+            water: [Rgb::new(56, 86, 128), Rgb::new(86, 114, 148), Rgb::new(124, 142, 164), Rgb::new(168, 168, 172), Rgb::new(212, 192, 164), Rgb::new(98, 124, 152)],
+            sun: [Rgb::new(252, 226, 156), Rgb::new(255, 244, 198), Rgb::new(255, 255, 238), Rgb::new(255, 238, 184)],
+            ridge: [Rgb::new(162, 98, 64), Rgb::new(128, 74, 50), Rgb::new(94, 52, 36), Rgb::new(62, 34, 26)],
+            star_color: Rgb::new(242, 236, 216),
+            star_vis: 0.0,
+        },
+    ),
+    (
+        hr(16.0),
+        PresetTodFrame {
+            sky: [Rgb::new(58, 76, 128), Rgb::new(98, 92, 134), Rgb::new(148, 108, 128), Rgb::new(196, 132, 112), Rgb::new(234, 164, 102), Rgb::new(252, 202, 124)],
+            clouds: [Rgb::new(164, 128, 128), Rgb::new(208, 152, 124), Rgb::new(244, 188, 134), Rgb::new(255, 218, 156), Rgb::new(228, 172, 128), Rgb::new(176, 134, 124)],
+            aurora: [Rgb::new(112, 104, 136), Rgb::new(158, 122, 128), Rgb::new(204, 152, 122), Rgb::new(238, 186, 128), Rgb::new(192, 144, 126), Rgb::new(128, 114, 132)],
+            water: [Rgb::new(58, 52, 74), Rgb::new(96, 72, 82), Rgb::new(144, 96, 84), Rgb::new(192, 132, 92), Rgb::new(232, 168, 112), Rgb::new(108, 78, 84)],
+            sun: [Rgb::new(238, 168, 92), Rgb::new(254, 208, 128), Rgb::new(255, 244, 198), Rgb::new(248, 196, 114)],
+            ridge: [Rgb::new(136, 68, 48), Rgb::new(104, 50, 38), Rgb::new(72, 34, 28), Rgb::new(44, 20, 18)],
+            star_color: Rgb::new(255, 226, 188),
+            star_vis: 0.0,
+        },
+    ),
+    (
+        hr(18.0),
+        PresetTodFrame {
+            sky: [Rgb::new(24, 12, 32), Rgb::new(62, 22, 46), Rgb::new(122, 38, 52), Rgb::new(184, 68, 48), Rgb::new(228, 118, 52), Rgb::new(248, 178, 78)],
+            clouds: [Rgb::new(72, 28, 44), Rgb::new(128, 48, 48), Rgb::new(196, 86, 46), Rgb::new(244, 146, 68), Rgb::new(252, 194, 108), Rgb::new(136, 54, 48)],
+            aurora: [Rgb::new(92, 32, 48), Rgb::new(152, 58, 52), Rgb::new(214, 106, 58), Rgb::new(244, 162, 82), Rgb::new(196, 88, 54), Rgb::new(118, 44, 50)],
+            water: [Rgb::new(28, 14, 24), Rgb::new(54, 20, 30), Rgb::new(98, 34, 34), Rgb::new(146, 58, 38), Rgb::new(194, 96, 48), Rgb::new(226, 134, 64)],
+            sun: [Rgb::new(186, 72, 44), Rgb::new(232, 126, 56), Rgb::new(255, 236, 176), Rgb::new(214, 102, 52)],
+            ridge: [Rgb::new(92, 34, 34), Rgb::new(68, 24, 28), Rgb::new(42, 16, 22), Rgb::new(24, 10, 16)],
+            star_color: Rgb::new(255, 230, 196),
+            star_vis: 0.25,
+        },
+    ),
+    (
+        hr(19.75),
+        PresetTodFrame {
+            sky: [Rgb::new(16, 10, 30), Rgb::new(34, 18, 46), Rgb::new(62, 28, 58), Rgb::new(96, 42, 62), Rgb::new(132, 58, 60), Rgb::new(158, 76, 62)],
+            clouds: [Rgb::new(44, 22, 46), Rgb::new(76, 36, 56), Rgb::new(116, 54, 62), Rgb::new(154, 78, 68), Rgb::new(98, 46, 58), Rgb::new(54, 28, 48)],
+            aurora: [Rgb::new(48, 24, 48), Rgb::new(82, 38, 60), Rgb::new(124, 60, 68), Rgb::new(156, 86, 74), Rgb::new(108, 50, 62), Rgb::new(58, 28, 50)],
+            water: [Rgb::new(18, 12, 24), Rgb::new(34, 18, 34), Rgb::new(58, 28, 42), Rgb::new(88, 42, 48), Rgb::new(124, 62, 56), Rgb::new(44, 24, 38)],
+            sun: [Rgb::new(158, 86, 84), Rgb::new(204, 128, 102), Rgb::new(244, 198, 158), Rgb::new(186, 114, 96)],
+            ridge: [Rgb::new(58, 26, 36), Rgb::new(42, 18, 28), Rgb::new(26, 12, 20), Rgb::new(14, 7, 14)],
+            star_color: Rgb::new(255, 234, 206),
+            star_vis: 0.72,
+        },
+    ),
+    (
+        hr(21.5),
+        PresetTodFrame {
+            sky: [Rgb::new(12, 8, 24), Rgb::new(22, 14, 38), Rgb::new(34, 20, 50), Rgb::new(48, 28, 58), Rgb::new(66, 36, 62), Rgb::new(84, 46, 66)],
+            clouds: [Rgb::new(32, 20, 44), Rgb::new(50, 30, 54), Rgb::new(72, 40, 62), Rgb::new(98, 54, 70), Rgb::new(64, 36, 56), Rgb::new(38, 24, 46)],
+            aurora: [Rgb::new(28, 18, 42), Rgb::new(48, 30, 58), Rgb::new(74, 44, 72), Rgb::new(102, 60, 82), Rgb::new(68, 40, 66), Rgb::new(34, 22, 48)],
+            water: [Rgb::new(12, 9, 20), Rgb::new(22, 16, 32), Rgb::new(36, 24, 44), Rgb::new(54, 34, 54), Rgb::new(74, 44, 60), Rgb::new(26, 18, 36)],
+            sun: [Rgb::new(148, 120, 146), Rgb::new(196, 168, 190), Rgb::new(242, 226, 238), Rgb::new(182, 152, 178)],
+            ridge: [Rgb::new(42, 22, 36), Rgb::new(30, 16, 26), Rgb::new(18, 10, 20), Rgb::new(10, 6, 14)],
+            star_color: Rgb::new(255, 236, 212),
+            star_vis: 0.95,
+        },
+    ),
+];
+
+const NEON_TOD: [(f32, PresetTodFrame); 8] = [
+    (
+        hr(0.0),
+        PresetTodFrame {
+            sky: [Rgb::new(6, 8, 16), Rgb::new(12, 16, 30), Rgb::new(18, 22, 44), Rgb::new(28, 28, 58), Rgb::new(44, 32, 70), Rgb::new(64, 38, 82)],
+            clouds: [Rgb::new(16, 22, 40), Rgb::new(26, 36, 62), Rgb::new(42, 48, 84), Rgb::new(76, 52, 104), Rgb::new(112, 60, 118), Rgb::new(26, 32, 56)],
+            aurora: [Rgb::new(14, 24, 44), Rgb::new(20, 66, 94), Rgb::new(36, 128, 156), Rgb::new(78, 188, 204), Rgb::new(186, 88, 168), Rgb::new(116, 58, 134)],
+            water: [Rgb::new(6, 10, 20), Rgb::new(12, 20, 38), Rgb::new(22, 50, 76), Rgb::new(42, 112, 138), Rgb::new(118, 50, 108), Rgb::new(158, 60, 118)],
+            sun: [Rgb::new(92, 60, 124), Rgb::new(218, 98, 156), Rgb::new(122, 214, 232), Rgb::new(236, 184, 228)],
+            ridge: [Rgb::new(28, 24, 46), Rgb::new(19, 17, 34), Rgb::new(12, 12, 24), Rgb::new(7, 8, 16)],
+            star_color: Rgb::new(190, 232, 255),
+            star_vis: 1.0,
+        },
+    ),
+    (
+        hr(5.0),
+        PresetTodFrame {
+            sky: [Rgb::new(14, 18, 36), Rgb::new(24, 30, 56), Rgb::new(42, 42, 78), Rgb::new(70, 54, 96), Rgb::new(108, 68, 112), Rgb::new(148, 88, 124)],
+            clouds: [Rgb::new(30, 36, 62), Rgb::new(48, 54, 86), Rgb::new(78, 68, 106), Rgb::new(124, 82, 120), Rgb::new(148, 96, 128), Rgb::new(56, 52, 88)],
+            aurora: [Rgb::new(24, 38, 66), Rgb::new(38, 82, 112), Rgb::new(66, 136, 162), Rgb::new(112, 178, 196), Rgb::new(178, 104, 168), Rgb::new(118, 76, 138)],
+            water: [Rgb::new(14, 20, 38), Rgb::new(26, 36, 62), Rgb::new(46, 66, 98), Rgb::new(82, 116, 142), Rgb::new(138, 78, 124), Rgb::new(166, 88, 132)],
+            sun: [Rgb::new(126, 86, 144), Rgb::new(224, 126, 168), Rgb::new(152, 212, 232), Rgb::new(240, 194, 224)],
+            ridge: [Rgb::new(40, 36, 62), Rgb::new(28, 26, 46), Rgb::new(18, 18, 34), Rgb::new(10, 12, 24)],
+            star_color: Rgb::new(208, 234, 255),
+            star_vis: 0.45,
+        },
+    ),
+    (
+        hr(7.5),
+        PresetTodFrame {
+            sky: [Rgb::new(54, 78, 116), Rgb::new(76, 102, 138), Rgb::new(106, 126, 158), Rgb::new(138, 148, 176), Rgb::new(174, 172, 190), Rgb::new(208, 194, 202)],
+            clouds: [Rgb::new(138, 150, 174), Rgb::new(168, 176, 196), Rgb::new(198, 198, 214), Rgb::new(222, 208, 218), Rgb::new(194, 188, 206), Rgb::new(148, 156, 180)],
+            aurora: [Rgb::new(72, 114, 152), Rgb::new(98, 148, 182), Rgb::new(126, 178, 202), Rgb::new(162, 198, 214), Rgb::new(198, 156, 198), Rgb::new(146, 132, 178)],
+            water: [Rgb::new(38, 56, 86), Rgb::new(56, 80, 114), Rgb::new(82, 114, 146), Rgb::new(112, 148, 174), Rgb::new(162, 118, 156), Rgb::new(186, 128, 162)],
+            sun: [Rgb::new(168, 138, 182), Rgb::new(228, 162, 192), Rgb::new(196, 232, 244), Rgb::new(242, 218, 234)],
+            ridge: [Rgb::new(66, 72, 98), Rgb::new(48, 54, 78), Rgb::new(32, 38, 58), Rgb::new(20, 24, 38)],
+            star_color: Rgb::new(208, 224, 242),
+            star_vis: 0.0,
+        },
+    ),
+    (
+        hr(12.5),
+        PresetTodFrame {
+            sky: [Rgb::new(68, 98, 138), Rgb::new(92, 124, 162), Rgb::new(122, 150, 184), Rgb::new(154, 174, 202), Rgb::new(188, 198, 218), Rgb::new(218, 222, 232)],
+            clouds: [Rgb::new(168, 180, 198), Rgb::new(196, 206, 218), Rgb::new(224, 228, 236), Rgb::new(238, 236, 240), Rgb::new(214, 218, 228), Rgb::new(178, 188, 204)],
+            aurora: [Rgb::new(88, 132, 172), Rgb::new(112, 164, 198), Rgb::new(138, 192, 216), Rgb::new(172, 210, 226), Rgb::new(206, 172, 208), Rgb::new(158, 148, 188)],
+            water: [Rgb::new(46, 70, 102), Rgb::new(66, 98, 132), Rgb::new(92, 134, 164), Rgb::new(122, 168, 190), Rgb::new(176, 136, 168), Rgb::new(198, 148, 176)],
+            sun: [Rgb::new(184, 158, 194), Rgb::new(232, 178, 202), Rgb::new(218, 242, 250), Rgb::new(246, 228, 240)],
+            ridge: [Rgb::new(78, 86, 112), Rgb::new(58, 66, 90), Rgb::new(40, 46, 68), Rgb::new(26, 30, 46)],
+            star_color: Rgb::new(218, 222, 232),
+            star_vis: 0.0,
+        },
+    ),
+    (
+        hr(16.0),
+        PresetTodFrame {
+            sky: [Rgb::new(44, 58, 98), Rgb::new(66, 74, 118), Rgb::new(98, 88, 138), Rgb::new(138, 104, 152), Rgb::new(182, 122, 158), Rgb::new(214, 142, 156)],
+            clouds: [Rgb::new(104, 102, 138), Rgb::new(142, 122, 154), Rgb::new(182, 144, 166), Rgb::new(212, 164, 174), Rgb::new(168, 132, 158), Rgb::new(116, 108, 142)],
+            aurora: [Rgb::new(58, 86, 128), Rgb::new(82, 124, 162), Rgb::new(112, 162, 188), Rgb::new(152, 190, 206), Rgb::new(208, 128, 178), Rgb::new(148, 98, 156)],
+            water: [Rgb::new(32, 42, 72), Rgb::new(48, 62, 98), Rgb::new(74, 94, 132), Rgb::new(108, 134, 162), Rgb::new(168, 98, 142), Rgb::new(196, 112, 148)],
+            sun: [Rgb::new(166, 112, 164), Rgb::new(236, 144, 176), Rgb::new(188, 224, 240), Rgb::new(244, 204, 224)],
+            ridge: [Rgb::new(58, 56, 84), Rgb::new(42, 40, 64), Rgb::new(28, 28, 48), Rgb::new(18, 18, 32)],
+            star_color: Rgb::new(224, 228, 250),
+            star_vis: 0.0,
+        },
+    ),
+    (
+        hr(18.5),
+        PresetTodFrame {
+            sky: [Rgb::new(16, 16, 38), Rgb::new(28, 24, 58), Rgb::new(48, 32, 78), Rgb::new(78, 42, 96), Rgb::new(116, 54, 112), Rgb::new(148, 68, 118)],
+            clouds: [Rgb::new(32, 30, 60), Rgb::new(54, 42, 82), Rgb::new(88, 56, 102), Rgb::new(136, 70, 118), Rgb::new(168, 82, 128), Rgb::new(58, 44, 84)],
+            aurora: [Rgb::new(24, 34, 64), Rgb::new(36, 78, 112), Rgb::new(56, 138, 166), Rgb::new(102, 188, 202), Rgb::new(208, 92, 172), Rgb::new(136, 68, 144)],
+            water: [Rgb::new(12, 16, 34), Rgb::new(22, 32, 58), Rgb::new(38, 66, 98), Rgb::new(66, 124, 148), Rgb::new(152, 68, 124), Rgb::new(192, 76, 132)],
+            sun: [Rgb::new(132, 76, 142), Rgb::new(234, 112, 164), Rgb::new(144, 214, 232), Rgb::new(242, 192, 224)],
+            ridge: [Rgb::new(40, 32, 58), Rgb::new(28, 24, 44), Rgb::new(18, 16, 32), Rgb::new(10, 10, 22)],
+            star_color: Rgb::new(212, 232, 255),
+            star_vis: 0.4,
+        },
+    ),
+    (
+        hr(20.5),
+        PresetTodFrame {
+            sky: [Rgb::new(8, 10, 20), Rgb::new(15, 19, 36), Rgb::new(24, 27, 50), Rgb::new(36, 35, 66), Rgb::new(54, 40, 78), Rgb::new(76, 46, 90)],
+            clouds: [Rgb::new(18, 24, 46), Rgb::new(30, 40, 68), Rgb::new(46, 54, 90), Rgb::new(80, 56, 108), Rgb::new(118, 64, 122), Rgb::new(28, 34, 60)],
+            aurora: [Rgb::new(16, 26, 48), Rgb::new(22, 66, 94), Rgb::new(38, 126, 154), Rgb::new(78, 186, 202), Rgb::new(186, 88, 168), Rgb::new(118, 60, 136)],
+            water: [Rgb::new(8, 12, 22), Rgb::new(14, 22, 40), Rgb::new(24, 52, 78), Rgb::new(44, 114, 138), Rgb::new(118, 52, 108), Rgb::new(160, 62, 118)],
+            sun: [Rgb::new(92, 62, 124), Rgb::new(220, 100, 158), Rgb::new(126, 214, 232), Rgb::new(238, 186, 228)],
+            ridge: [Rgb::new(32, 28, 52), Rgb::new(22, 20, 38), Rgb::new(14, 14, 28), Rgb::new(8, 9, 18)],
+            star_color: Rgb::new(190, 232, 255),
+            star_vis: 0.9,
+        },
+    ),
+    (
+        hr(22.5),
+        PresetTodFrame {
+            sky: [Rgb::new(6, 8, 17), Rgb::new(12, 16, 32), Rgb::new(20, 24, 46), Rgb::new(30, 30, 60), Rgb::new(46, 34, 72), Rgb::new(66, 40, 84)],
+            clouds: [Rgb::new(17, 23, 42), Rgb::new(27, 37, 64), Rgb::new(43, 50, 86), Rgb::new(77, 54, 106), Rgb::new(114, 62, 120), Rgb::new(27, 33, 58)],
+            aurora: [Rgb::new(15, 25, 46), Rgb::new(21, 66, 94), Rgb::new(37, 128, 156), Rgb::new(78, 188, 204), Rgb::new(186, 88, 168), Rgb::new(117, 59, 135)],
+            water: [Rgb::new(7, 11, 21), Rgb::new(13, 21, 39), Rgb::new(23, 51, 77), Rgb::new(43, 113, 138), Rgb::new(118, 51, 108), Rgb::new(159, 61, 118)],
+            sun: [Rgb::new(92, 60, 124), Rgb::new(219, 99, 157), Rgb::new(124, 214, 232), Rgb::new(237, 185, 228)],
+            ridge: [Rgb::new(30, 26, 48), Rgb::new(20, 18, 36), Rgb::new(13, 13, 26), Rgb::new(7, 8, 17)],
+            star_color: Rgb::new(190, 232, 255),
+            star_vis: 1.0,
+        },
+    ),
+];
+
+/// Luminance-aware atmospheric grading used for single-snapshot CanvasCycle JSON scenes
+/// and static custom images that don't carry embedded Living Worlds multi-palette timelines.
+#[derive(Clone, Copy)]
+struct AtmosphericGrade {
+    gain: (f32, f32, f32),
+    shadow_tint: (f32, f32, f32),
+    shadow_strength: f32,
+    saturation: f32,
+    emissive_protect: f32,
+}
+
+impl AtmosphericGrade {
+    fn lerp(self, other: Self, t: f32) -> Self {
+        let l = |a: f32, b: f32| a + (b - a) * t;
+        Self {
+            gain: (
+                l(self.gain.0, other.gain.0),
+                l(self.gain.1, other.gain.1),
+                l(self.gain.2, other.gain.2),
+            ),
+            shadow_tint: (
+                l(self.shadow_tint.0, other.shadow_tint.0),
+                l(self.shadow_tint.1, other.shadow_tint.1),
+                l(self.shadow_tint.2, other.shadow_tint.2),
+            ),
+            shadow_strength: l(self.shadow_strength, other.shadow_strength),
+            saturation: l(self.saturation, other.saturation),
+            emissive_protect: l(self.emissive_protect, other.emissive_protect),
+        }
+    }
+
+    fn apply(self, c: Rgb, avg_lum: f32) -> Rgb {
+        // Moderate darkening automatically for scenes that are already nocturnal/dark
+        // (e.g. Haunted Ruins, Crystal Caves) so they never crush to flat black.
+        let scene_dark_factor = ((avg_lum - 0.14) / 0.28).clamp(0.28, 1.0);
+        let eff_gain = (
+            1.0 + (self.gain.0 - 1.0) * scene_dark_factor,
+            1.0 + (self.gain.1 - 1.0) * scene_dark_factor,
+            1.0 + (self.gain.2 - 1.0) * scene_dark_factor,
+        );
+        let eff_shadow = self.shadow_strength * scene_dark_factor;
+        let eff_sat = 1.0 + (self.saturation - 1.0) * scene_dark_factor;
+
+        let lum = (0.299 * c.0 + 0.587 * c.1 + 0.114 * c.2) / 255.0;
+        // Protect bright emissive accents (lanterns, campfires, stars, moonlit foam)
+        let em_raw = ((lum - 0.66) / 0.30).clamp(0.0, 1.0);
+        let em = em_raw * em_raw * (3.0 - 2.0 * em_raw) * self.emissive_protect;
+
+        // Slight scotopic desaturation at night
+        let luma_v = lum * 255.0;
+        let sr = luma_v + (c.0 - luma_v) * eff_sat;
+        let sg = luma_v + (c.1 - luma_v) * eff_sat;
+        let sb = luma_v + (c.2 - luma_v) * eff_sat;
+
+        // Directional tint gain + ambient shadow fill
+        let shadow_mask = (1.0 - lum).powf(1.35) * eff_shadow;
+        let gr = sr * eff_gain.0 * (1.0 - shadow_mask) + self.shadow_tint.0 * shadow_mask;
+        let gg = sg * eff_gain.1 * (1.0 - shadow_mask) + self.shadow_tint.1 * shadow_mask;
+        let gb = sb * eff_gain.2 * (1.0 - shadow_mask) + self.shadow_tint.2 * shadow_mask;
+
+        // Blend back toward crisp original hue for glowing highlights
+        Rgb(
+            (gr + (c.0 - gr) * em).clamp(0.0, 255.0),
+            (gg + (c.1 - gg) * em).clamp(0.0, 255.0),
+            (gb + (c.2 - gb) * em).clamp(0.0, 255.0),
+        )
+    }
+}
+
+const ATMOSPHERIC_TOD: [(f32, AtmosphericGrade); 8] = [
+    (
+        hr(0.0), // Midnight
+        AtmosphericGrade {
+            gain: (0.36, 0.44, 0.72),
+            shadow_tint: (12.0, 20.0, 56.0),
+            shadow_strength: 0.42,
+            saturation: 0.74,
+            emissive_protect: 0.62,
+        },
+    ),
+    (
+        hr(4.75), // Pre-Dawn
+        AtmosphericGrade {
+            gain: (0.50, 0.54, 0.80),
+            shadow_tint: (24.0, 24.0, 66.0),
+            shadow_strength: 0.34,
+            saturation: 0.82,
+            emissive_protect: 0.48,
+        },
+    ),
+    (
+        hr(6.5), // Dawn
+        AtmosphericGrade {
+            gain: (1.04, 0.90, 0.92),
+            shadow_tint: (72.0, 54.0, 96.0),
+            shadow_strength: 0.18,
+            saturation: 1.04,
+            emissive_protect: 0.18,
+        },
+    ),
+    (
+        hr(9.5), // Morning (neutral faithful daylight)
+        AtmosphericGrade {
+            gain: (1.02, 1.01, 1.00),
+            shadow_tint: (160.0, 180.0, 210.0),
+            shadow_strength: 0.03,
+            saturation: 1.02,
+            emissive_protect: 0.0,
+        },
+    ),
+    (
+        hr(13.0), // Noon (identity)
+        AtmosphericGrade {
+            gain: (1.0, 1.0, 1.0),
+            shadow_tint: (200.0, 220.0, 240.0),
+            shadow_strength: 0.0,
+            saturation: 1.0,
+            emissive_protect: 0.0,
+        },
+    ),
+    (
+        hr(16.0), // Late Afternoon
+        AtmosphericGrade {
+            gain: (1.06, 0.98, 0.88),
+            shadow_tint: (110.0, 82.0, 74.0),
+            shadow_strength: 0.08,
+            saturation: 1.04,
+            emissive_protect: 0.0,
+        },
+    ),
+    (
+        hr(18.25), // Sunset / Golden Hour
+        AtmosphericGrade {
+            gain: (1.12, 0.84, 0.68),
+            shadow_tint: (68.0, 34.0, 78.0),
+            shadow_strength: 0.24,
+            saturation: 1.08,
+            emissive_protect: 0.24,
+        },
+    ),
+    (
+        hr(20.5), // Dusk -> Night
+        AtmosphericGrade {
+            gain: (0.48, 0.50, 0.78),
+            shadow_tint: (18.0, 20.0, 62.0),
+            shadow_strength: 0.36,
+            saturation: 0.80,
+            emissive_protect: 0.52,
+        },
+    ),
+];
+
 /// Platform-independent 32-bit BGRA color entry whose memory layout matches
 /// both Win32 `RGBQUAD` and little-endian Wayland `wl_shm::Format::Xrgb8888`.
 #[repr(C)]
@@ -120,12 +813,23 @@ pub struct PaletteEngine {
     base_sun: [Rgb; 32],
     base_ridge: [Rgb; 16],
     base_custom: [Rgb; 240],
+    custom_tod: [Rgb; 240],
+    custom_avg_lum: f32,
     custom_cycles: Vec<CycleRange>,
+    custom_timeline: Vec<TimelineKeyframe>,
     time: f32,
+    tod_enabled: bool,
+    tod_secs: f32,
+    last_tod_key: i64,
 }
 
 impl PaletteEngine {
-    pub fn new(preset: ScenePreset, custom_data: Option<CustomPaletteData>) -> Self {
+    pub fn new(
+        preset: ScenePreset,
+        custom_data: Option<CustomPaletteData>,
+        time_of_day: bool,
+        tod_secs: f32,
+    ) -> Self {
         let mut engine = Self {
             colors: [RgbQuad::default(); 256],
             preset,
@@ -137,17 +841,29 @@ impl PaletteEngine {
             base_sun: [Rgb::new(0, 0, 0); 32],
             base_ridge: [Rgb::new(0, 0, 0); 16],
             base_custom: [Rgb::new(0, 0, 0); 240],
+            custom_tod: [Rgb::new(0, 0, 0); 240],
+            custom_avg_lum: 0.35,
             custom_cycles: Vec::new(),
+            custom_timeline: Vec::new(),
             time: 0.0,
+            tod_enabled: time_of_day,
+            tod_secs: tod_secs.rem_euclid(SECS_PER_DAY),
+            last_tod_key: i64::MIN,
         };
 
         if preset == ScenePreset::CustomImage
             && let Some(data) = custom_data
         {
+            let mut lum_sum = 0.0f32;
             for i in 0..240 {
-                engine.base_custom[i] = Rgb::new(data.colors[i].r, data.colors[i].g, data.colors[i].b);
+                let c = Rgb::new(data.colors[i].r, data.colors[i].g, data.colors[i].b);
+                engine.base_custom[i] = c;
+                engine.custom_tod[i] = c;
+                lum_sum += (0.299 * c.0 + 0.587 * c.1 + 0.114 * c.2) / 255.0;
             }
+            engine.custom_avg_lum = lum_sum / 240.0;
             engine.custom_cycles = data.cycles;
+            engine.custom_timeline = data.timeline;
         } else {
             let effective = if preset == ScenePreset::CustomImage {
                 ScenePreset::DuskLake
@@ -159,8 +875,75 @@ impl PaletteEngine {
         }
 
         engine.init_ui_palette();
+        engine.update_time_of_day(time_of_day, tod_secs);
         engine.apply_phase(true);
         engine
+    }
+
+    pub fn update_time_of_day(&mut self, enabled: bool, secs: f32) {
+        let clamped = secs.rem_euclid(SECS_PER_DAY);
+        let key = if enabled { 1 } else { -1 };
+        if key == self.last_tod_key
+            && (!enabled || (clamped - self.tod_secs).abs() < 0.01)
+        {
+            return;
+        }
+        self.tod_enabled = enabled;
+        self.tod_secs = clamped;
+        self.last_tod_key = key;
+
+        if self.preset == ScenePreset::CustomImage {
+            if !enabled {
+                self.custom_tod.copy_from_slice(&self.base_custom);
+            } else if !self.custom_timeline.is_empty() {
+                // Authentic Living Worlds multi-palette timeline with smooth sub-second blending.
+                let stops: Vec<(f32, usize)> = self
+                    .custom_timeline
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, kf)| (kf.offset_secs, idx))
+                    .collect();
+                let (bi, ai, t) = timeline_bracket(&stops, clamped, true);
+                let before = &self.custom_timeline[stops[bi].1].colors;
+                let after = &self.custom_timeline[stops[ai].1].colors;
+                for i in 0..240 {
+                    let ca = Rgb::new(before[i].r, before[i].g, before[i].b);
+                    let cb = Rgb::new(after[i].r, after[i].g, after[i].b);
+                    self.custom_tod[i] = ca.lerp_smooth(cb, t);
+                }
+            } else {
+                let (bi, ai, t) = timeline_bracket(&ATMOSPHERIC_TOD, clamped, true);
+                let grade = ATMOSPHERIC_TOD[bi].1.lerp(ATMOSPHERIC_TOD[ai].1, t);
+                for i in 0..240 {
+                    self.custom_tod[i] = grade.apply(self.base_custom[i], self.custom_avg_lum);
+                }
+            }
+            return;
+        }
+
+        if !enabled {
+            self.load_preset_ramps(self.preset);
+            return;
+        }
+
+        let timeline = preset_tod_timeline(self.preset);
+        let (bi, ai, t) = timeline_bracket(timeline, clamped, true);
+        let frame = timeline[bi].1.lerp(timeline[ai].1, t);
+        for i in 0..32 {
+            self.base_sky[i] = sample_stops(&frame.sky, i as f32 / 31.0);
+            self.base_clouds[i] = sample_loop(&frame.clouds, i as f32 / 32.0);
+            self.base_aurora[i] = sample_loop(&frame.aurora, i as f32 / 32.0);
+            let phase = (i as f32 / 32.0) * std::f32::consts::TAU;
+            let glow = (0.5 + 0.5 * phase.sin()).powf(4.0) * frame.star_vis.clamp(0.0, 1.0);
+            self.base_stars[i] = self.base_sky[0].lerp(frame.star_color, glow);
+            self.base_sun[i] = sample_loop(&frame.sun, i as f32 / 32.0);
+        }
+        for i in 0..64 {
+            self.base_water[i] = sample_loop(&frame.water, i as f32 / 64.0);
+        }
+        for i in 0..16 {
+            self.base_ridge[i] = sample_stops(&frame.ridge, i as f32 / 15.0);
+        }
     }
 
     fn init_ui_palette(&mut self) {
@@ -445,12 +1228,25 @@ impl PaletteEngine {
         }
     }
 
-    pub fn tick(&mut self, dt_secs: f32, speed: f32, blend_shift: bool) {
+    pub fn tick(
+        &mut self,
+        dt_secs: f32,
+        speed: f32,
+        blend_shift: bool,
+        time_of_day: bool,
+        tod_secs: f32,
+    ) {
         let step = (dt_secs * speed).clamp(0.0, 2.0);
         self.time += step;
         if self.time > 100_000.0 {
             self.time = self.time.rem_euclid(10_000.0);
         }
+        self.update_time_of_day(time_of_day, tod_secs);
+        self.apply_phase(blend_shift);
+    }
+
+    pub fn refresh_tod_now(&mut self, blend_shift: bool, time_of_day: bool, tod_secs: f32) {
+        self.update_time_of_day(time_of_day, tod_secs);
         self.apply_phase(blend_shift);
     }
 
@@ -462,12 +1258,12 @@ impl PaletteEngine {
                 // Static raster image: subtle atmospheric brightness shimmer.
                 let breath = 0.96 + 0.04 * (t * 0.45).sin();
                 for i in 0..240 {
-                    self.colors[i] = self.base_custom[i].scale(breath).to_quad();
+                    self.colors[i] = self.custom_tod[i].scale(breath).to_quad();
                 }
             } else {
                 // Ported directly from jhuckaby/canvascycle palette.js (BlendShift + reverse 0..=5).
                 let mut work = [Rgb::new(0, 0, 0); 240];
-                work.copy_from_slice(&self.base_custom);
+                work.copy_from_slice(&self.custom_tod);
                 let time_ms = t * 1000.0;
 
                 for cyc in &self.custom_cycles {
@@ -662,9 +1458,15 @@ fn apply_procedural_cycle<const N: usize>(
     }
 }
 
+pub struct TimelineKeyframe {
+    pub offset_secs: f32,
+    pub colors: [RgbQuadRaw; 240],
+}
+
 pub struct CustomPaletteData {
     pub colors: [RgbQuadRaw; 240],
     pub cycles: Vec<CycleRange>,
+    pub timeline: Vec<TimelineKeyframe>,
 }
 
 #[inline]
@@ -705,6 +1507,7 @@ pub fn build_background(
                         CustomPaletteData {
                             colors,
                             cycles: Vec::new(),
+                            timeline: Vec::new(),
                         },
                     )
                 })
@@ -742,12 +1545,13 @@ fn load_canvas_cycle_json(
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     let v: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("Invalid Canvas Cycle JSON: {e}"))?;
+    let base_v = v.get("base").unwrap_or(&v);
 
-    let src_w = v
+    let src_w = base_v
         .get("width")
         .and_then(|x| x.as_u64())
         .ok_or("Missing width in JSON")? as usize;
-    let src_h = v
+    let src_h = base_v
         .get("height")
         .and_then(|x| x.as_u64())
         .ok_or("Missing height in JSON")? as usize;
@@ -755,7 +1559,7 @@ fn load_canvas_cycle_json(
         return Err("Invalid zero dimensions in JSON".into());
     }
 
-    let colors_arr = v
+    let colors_arr = base_v
         .get("colors")
         .and_then(|x| x.as_array())
         .ok_or("Missing colors array in JSON")?;
@@ -797,7 +1601,7 @@ fn load_canvas_cycle_json(
         remap[i] = best_idx;
     }
 
-    let pixels_arr = v
+    let pixels_arr = base_v
         .get("pixels")
         .and_then(|x| x.as_array())
         .ok_or("Missing pixels array in JSON")?;
@@ -825,7 +1629,7 @@ fn load_canvas_cycle_json(
     }
 
     let mut cycles = Vec::new();
-    if let Some(cyc_arr) = v.get("cycles").and_then(|x| x.as_array()) {
+    if let Some(cyc_arr) = base_v.get("cycles").and_then(|x| x.as_array()) {
         for c in cyc_arr {
             let low = c.get("low").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
             let high = c.get("high").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
@@ -843,7 +1647,55 @@ fn load_canvas_cycle_json(
         }
     }
 
-    Ok((out, CustomPaletteData { colors, cycles }))
+    // Optional Living Worlds multi-palette timeline: `palettes` + `timeline`.
+    let mut timeline = Vec::new();
+    if let (Some(pal_map), Some(tl_map)) = (
+        v.get("palettes").and_then(|x| x.as_object()),
+        v.get("timeline").and_then(|x| x.as_object()),
+    ) {
+        for (offset_str, pal_key_v) in tl_map {
+            let Ok(offset_raw) = offset_str.trim().parse::<f32>() else {
+                continue;
+            };
+            let Some(pal_key) = pal_key_v.as_str() else {
+                continue;
+            };
+            let Some(pal_colors_arr) = pal_map
+                .get(pal_key)
+                .and_then(|p| p.get("colors"))
+                .and_then(|c| c.as_array())
+            else {
+                continue;
+            };
+            let mut kf_colors = [RgbQuadRaw { r: 0, g: 0, b: 0 }; 240];
+            for (i, entry) in pal_colors_arr.iter().take(240).enumerate() {
+                if let Some(rgb) = entry.as_array()
+                    && rgb.len() >= 3
+                {
+                    kf_colors[i] = RgbQuadRaw {
+                        r: rgb[0].as_u64().unwrap_or(0).min(255) as u8,
+                        g: rgb[1].as_u64().unwrap_or(0).min(255) as u8,
+                        b: rgb[2].as_u64().unwrap_or(0).min(255) as u8,
+                    };
+                }
+            }
+            timeline.push(TimelineKeyframe {
+                offset_secs: offset_raw.rem_euclid(SECS_PER_DAY),
+                colors: kf_colors,
+            });
+        }
+        timeline.sort_by(|a, b| a.offset_secs.total_cmp(&b.offset_secs));
+        timeline.dedup_by(|a, b| (a.offset_secs - b.offset_secs).abs() < 0.5);
+    }
+
+    Ok((
+        out,
+        CustomPaletteData {
+            colors,
+            cycles,
+            timeline,
+        },
+    ))
 }
 
 /// Loads PNG/JPG/BMP/WebP/GIF via built-in WIC, cover-fits to target size,
@@ -1285,4 +2137,83 @@ pub fn generate_scene(
     }
 
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeline_bracket_wraps_midnight() {
+        let stops = [(hr(2.0), 0), (hr(10.0), 1), (hr(22.0), 2)];
+        // 00:00 sits halfway between 22:00 (-2h) and 02:00 (+2h)
+        let (bi, ai, t) = timeline_bracket(&stops, 0.0, false);
+        assert_eq!((bi, ai), (2, 0));
+        assert!((t - 0.5).abs() < 1e-4);
+
+        // Exact keyframe match at 10:00
+        let (bi2, _, t2) = timeline_bracket(&stops, hr(10.0), false);
+        assert_eq!(bi2, 1);
+        assert!(t2.abs() < 1e-4);
+
+        // 23:00 is 1/4 of the way from 22:00 to 02:00
+        let (bi3, ai3, t3) = timeline_bracket(&stops, hr(23.0), false);
+        assert_eq!((bi3, ai3), (2, 0));
+        assert!((t3 - 0.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn procedural_palette_shifts_brightness_with_time_of_day() {
+        let night = PaletteEngine::new(ScenePreset::DuskLake, None, true, hr(0.0));
+        let noon = PaletteEngine::new(ScenePreset::DuskLake, None, true, hr(13.0));
+        let night_lum = night.colors[0].r as f32 + night.colors[0].g as f32 + night.colors[0].b as f32;
+        let noon_lum = noon.colors[0].r as f32 + noon.colors[0].g as f32 + noon.colors[0].b as f32;
+        assert!(noon_lum > night_lum * 3.0, "noon sky ({noon_lum}) should be much brighter than midnight ({night_lum})");
+
+        let off_night = PaletteEngine::new(ScenePreset::DuskLake, None, false, hr(0.0));
+        let off_noon = PaletteEngine::new(ScenePreset::DuskLake, None, false, hr(13.0));
+        assert_eq!(off_night.colors[0], off_noon.colors[0]);
+    }
+
+    #[test]
+    fn atmospheric_grade_keeps_noon_faithful_and_cools_midnight() {
+        let mut colors = [RgbQuadRaw { r: 120, g: 130, b: 120 }; 240];
+        colors[10] = RgbQuadRaw { r: 255, g: 180, b: 60 }; // bright emissive accent
+        let make_data = |c| CustomPaletteData {
+            colors: c,
+            cycles: Vec::new(),
+            timeline: Vec::new(),
+        };
+        let base_off = PaletteEngine::new(ScenePreset::CustomImage, Some(make_data(colors)), false, hr(13.0));
+        let noon = PaletteEngine::new(ScenePreset::CustomImage, Some(make_data(colors)), true, hr(13.0));
+        let midnight = PaletteEngine::new(ScenePreset::CustomImage, Some(make_data(colors)), true, hr(0.0));
+
+        assert!((noon.colors[0].r as i32 - base_off.colors[0].r as i32).abs() <= 2);
+        assert!(midnight.colors[0].b > midnight.colors[0].r, "midnight midtone should shift cooler blue");
+        assert!(midnight.colors[10].r > midnight.colors[0].r * 2, "emissive highlight should stay bright at night");
+    }
+
+    #[test]
+    fn embedded_living_worlds_timeline_interpolates_palettes() {
+        let mut base = [RgbQuadRaw { r: 100, g: 100, b: 100 }; 240];
+        let mut night = [RgbQuadRaw { r: 10, g: 20, b: 60 }; 240];
+        let mut day = [RgbQuadRaw { r: 210, g: 220, b: 240 }; 240];
+        base[0] = RgbQuadRaw { r: 50, g: 50, b: 50 };
+        night[0] = RgbQuadRaw { r: 10, g: 20, b: 60 };
+        day[0] = RgbQuadRaw { r: 210, g: 220, b: 240 };
+        let data = CustomPaletteData {
+            colors: base,
+            cycles: Vec::new(),
+            timeline: vec![
+                TimelineKeyframe { offset_secs: 0.0, colors: night },
+                TimelineKeyframe { offset_secs: hr(12.0), colors: day },
+            ],
+        };
+        let eng = PaletteEngine::new(ScenePreset::CustomImage, Some(data), true, hr(6.0));
+        // At 06:00, halfway between 00:00 night and 12:00 day using gamma-2.0 perceptual lerp_smooth
+        // (then scaled by static breath 0.96 at t=0): sqrt((10^2+210^2)/2)*0.96 ≈ 143, etc.
+        assert!((eng.colors[0].r as i32 - 143).abs() <= 6);
+        assert!((eng.colors[0].g as i32 - 150).abs() <= 6);
+        assert!((eng.colors[0].b as i32 - 168).abs() <= 6);
+    }
 }

@@ -6,7 +6,14 @@ use crate::config::AppConfig;
 use crate::font::{Canvas, font_height};
 use crate::media::{ART_SIZE, MediaSnapshot, PlayState};
 use crate::palette::{PaletteEngine, build_background, idx};
-use crate::ticker::TickerSnapshot;
+use crate::ticker::{TickerSnapshot, local_secs_since_midnight};
+
+pub fn effective_tod_secs(config: &AppConfig) -> f32 {
+    config
+        .time_override_secs
+        .map(|s| s as f32)
+        .unwrap_or_else(local_secs_since_midnight)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirtyRect {
@@ -376,7 +383,12 @@ impl SceneState {
             height,
             stride,
         );
-        let palette = PaletteEngine::new(config.scene, custom_pal);
+        let palette = PaletteEngine::new(
+            config.scene,
+            custom_pal,
+            config.time_of_day,
+            effective_tod_secs(config),
+        );
         let mut state = Self {
             width,
             height,
@@ -494,7 +506,12 @@ impl SceneState {
             self.stride,
         );
         self.framebuffer = fb;
-        self.palette = PaletteEngine::new(config.scene, custom_pal);
+        self.palette = PaletteEngine::new(
+            config.scene,
+            custom_pal,
+            config.time_of_day,
+            effective_tod_secs(config),
+        );
         self.redraw_all_panes(config, windowed, ticker, media);
         warning
     }
@@ -516,7 +533,21 @@ impl SceneState {
 
     pub fn tick_palette(&mut self, config: &AppConfig) {
         let dt = 1.0 / config.fps.clamp(4, 15) as f32;
-        self.palette.tick(dt, config.cycle_speed, config.blend_shift);
+        self.palette.tick(
+            dt,
+            config.cycle_speed,
+            config.blend_shift,
+            config.time_of_day,
+            effective_tod_secs(config),
+        );
+    }
+
+    pub fn refresh_tod_now(&mut self, config: &AppConfig) {
+        self.palette.refresh_tod_now(
+            config.blend_shift,
+            config.time_of_day,
+            effective_tod_secs(config),
+        );
     }
 
     /// Converts the entire 8-bit indexed framebuffer into a packed XRGB8888 (`u32`) buffer.

@@ -24,13 +24,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_YESNO, MessageBoxW, PostMessageW, RegisterClassW, SPI_GETNONCLIENTMETRICS, SW_RESTORE,
     SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
     SystemParametersInfoW, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_BORDER,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER,
     WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, NONCLIENTMETRICSW,
+    WS_VISIBLE, NONCLIENTMETRICSW, KillTimer, SetTimer,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::config::{AppConfig, Corner, ScenePreset, parse_symbols, sanitize_url};
+use crate::palette::day_phase_label;
+use crate::render::effective_tod_secs;
 
 // Bitmask flags delivered via `WM_APP_CONFIG_CHANGED` to wallpaper window.
 pub const FLAG_REBUILD_BG: usize = 1 << 0;
@@ -42,6 +44,20 @@ pub const FLAG_EXIT_APP: usize = 1 << 5;
 
 const FPS_OPTIONS: [u32; 6] = [4, 6, 8, 10, 12, 15];
 const SPEED_OPTIONS: [f32; 6] = [0.5, 0.75, 1.0, 1.5, 2.0, 3.0];
+const TOD_PRESETS: [(Option<u32>, &str); 11] = [
+    (None, "Live (System Time)"),
+    (Some(0), "00:00  Midnight"),
+    (Some(3 * 3600), "03:00  Late Night"),
+    (Some(4 * 3600 + 45 * 60), "04:45  Pre-Dawn"),
+    (Some(6 * 3600 + 15 * 60), "06:15  Dawn"),
+    (Some(9 * 3600), "09:00  Morning"),
+    (Some(13 * 3600), "13:00  Noon"),
+    (Some(16 * 3600), "16:00  Afternoon"),
+    (Some(18 * 3600 + 15 * 60), "18:15  Sunset"),
+    (Some(20 * 3600 + 15 * 60), "20:15  Dusk"),
+    (Some(22 * 3600), "22:00  Night"),
+];
+const TIMER_TOD_CLOCK_ID: usize = 1;
 const BUILTIN_PRESETS: [ScenePreset; 4] = [
     ScenePreset::DuskLake,
     ScenePreset::AuroraFjord,
@@ -88,18 +104,26 @@ fn collect_scene_images(cfg: &AppConfig) -> Vec<String> {
         push_unique(p.clone());
     }
 
-    // Auto-discover bundled/local scenes inside `images/` next to cwd or executable.
+    // Auto-discover bundled/local scenes, preferring `images_worlds/` (full timelines) over `images/`.
     let mut dirs = Vec::new();
+    let mut push_root_dirs = |root: &Path| {
+        let worlds = root.join("images_worlds");
+        let legacy = root.join("images");
+        if worlds.is_dir() {
+            if !dirs.contains(&worlds) {
+                dirs.push(worlds);
+            }
+        } else if legacy.is_dir() && !dirs.contains(&legacy) {
+            dirs.push(legacy);
+        }
+    };
     if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd.join("images"));
+        push_root_dirs(&cwd);
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
     {
-        let d = parent.join("images");
-        if !dirs.contains(&d) {
-            dirs.push(d);
-        }
+        push_root_dirs(parent);
     }
     for dir in dirs {
         if let Ok(entries) = std::fs::read_dir(dir) {
@@ -128,6 +152,9 @@ const ID_SPEED_COMBO: isize = 106;
 const ID_MONITOR_COMBO: isize = 107;
 const ID_PAUSE_CHECK: isize = 108;
 const ID_BLEND_CHECK: isize = 109;
+const ID_TOD_CHECK: isize = 110;
+const ID_TOD_COMBO: isize = 111;
+const ID_TOD_LABEL: isize = 112;
 
 const ID_SHOW_TICKER: isize = 201;
 const ID_TICKER_SCALE: isize = 202;
@@ -286,10 +313,36 @@ impl SettingsState {
         set_child_text(self.hwnd, ID_STATUS_LABEL, msg);
     }
 
+    fn refresh_tod_label(&self) {
+        let label = if !self.draft.time_of_day {
+            "Off (base colors)".to_string()
+        } else {
+            let secs = effective_tod_secs(&self.draft);
+            let total = secs as u32 % 86_400;
+            let hh = total / 3600;
+            let mm = (total / 60) % 60;
+            let phase = day_phase_label(secs);
+            if self.draft.time_override_secs.is_some() {
+                format!("{hh:02}:{mm:02} · {phase}*")
+            } else {
+                format!("{hh:02}:{mm:02} · {phase}")
+            }
+        };
+        set_child_text(self.hwnd, ID_TOD_LABEL, &label);
+    }
+
+    fn leading_builtins(&self) -> &[ScenePreset] {
+        if self.scene_image_paths.is_empty() {
+            &BUILTIN_PRESETS
+        } else {
+            &[]
+        }
+    }
+
     fn rebuild_scene_combo(&mut self) {
         self.scene_image_paths = collect_scene_images(&self.draft);
         send_child_msg(self.hwnd, ID_SCENE_COMBO, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
-        for preset in BUILTIN_PRESETS {
+        for &preset in self.leading_builtins() {
             let name = HSTRING::from(preset.display_name());
             send_child_msg(
                 self.hwnd,
@@ -320,6 +373,7 @@ impl SettingsState {
     }
 
     fn selected_scene_combo_index(&self) -> usize {
+        let builtins = self.leading_builtins();
         if self.draft.scene == ScenePreset::CustomImage {
             if let Some(ref cur) = self.draft.custom_bg_path
                 && let Some(pos) = self
@@ -327,11 +381,11 @@ impl SettingsState {
                     .iter()
                     .position(|p| p.eq_ignore_ascii_case(cur))
             {
-                return BUILTIN_PRESETS.len() + pos;
+                return builtins.len() + pos;
             }
-            return BUILTIN_PRESETS.len() + self.scene_image_paths.len();
+            return builtins.len() + self.scene_image_paths.len();
         }
-        BUILTIN_PRESETS
+        builtins
             .iter()
             .position(|&p| p == self.draft.scene)
             .unwrap_or(0)
@@ -384,6 +438,22 @@ impl SettingsState {
 
             set_checkbox(self.hwnd, ID_PAUSE_CHECK, self.draft.paused);
             set_checkbox(self.hwnd, ID_BLEND_CHECK, self.draft.blend_shift);
+            set_checkbox(self.hwnd, ID_TOD_CHECK, self.draft.time_of_day);
+            let tod_idx = match self.draft.time_override_secs {
+                None => 0,
+                Some(secs) => TOD_PRESETS
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .min_by_key(|(_, (opt, _))| opt.unwrap_or(0).abs_diff(secs))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0),
+            };
+            send_child_msg(self.hwnd, ID_TOD_COMBO, CB_SETCURSEL, WPARAM(tod_idx), LPARAM(0));
+            if let Some(cb) = get_child(self.hwnd, ID_TOD_COMBO) {
+                let _ = EnableWindow(cb, self.draft.time_of_day);
+            }
+            self.refresh_tod_label();
             set_checkbox(self.hwnd, ID_SHOW_TICKER, self.draft.show_ticker);
             set_checkbox(self.hwnd, ID_SHOW_MEDIA, self.draft.show_media);
             set_checkbox(self.hwnd, ID_SHOW_ART, self.draft.show_album_art);
@@ -517,7 +587,7 @@ pub fn open_or_focus(
     let s = |v: i32| (v * dpi + 48) / 96;
 
     let win_w = s(576);
-    let win_h = s(662);
+    let win_h = s(696);
 
     let hwnd = match unsafe {
         CreateWindowExW(
@@ -560,6 +630,7 @@ pub fn open_or_focus(
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         SETTINGS_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        let _ = SetTimer(Some(hwnd), TIMER_TOD_CLOCK_ID, 1000, None);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
     }
@@ -664,7 +735,7 @@ fn build_controls(
     let none_ex = Default::default();
 
     // Group 1: Background & Animation
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("Background && Animation"), group_style, none_ex, s(14), s(10), s(532), s(148), 0, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("Background && Animation"), group_style, none_ex, s(14), s(10), s(532), s(182), 0, font);
     add_control(hwnd, hinstance, w!("STATIC"), w!("Scene:"), Default::default(), none_ex, s(28), s(36), s(48), s(20), 0, font);
     let scene_cb = add_control(hwnd, hinstance, w!("COMBOBOX"), w!(""), combo_style, none_ex, s(78), s(32), s(210), s(260), ID_SCENE_COMBO, font);
     let _ = scene_cb;
@@ -702,8 +773,18 @@ fn build_controls(
     add_control(hwnd, hinstance, w!("BUTTON"), w!("Pause animation (0% idle CPU)"), chk_style, none_ex, s(28), s(124), s(260), s(22), ID_PAUSE_CHECK, font);
     add_control(hwnd, hinstance, w!("BUTTON"), w!("BlendShift (smooth blend)"), chk_style, none_ex, s(300), s(124), s(230), s(22), ID_BLEND_CHECK, font);
 
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("Link colors to time of day"), chk_style, none_ex, s(28), s(154), s(192), s(22), ID_TOD_CHECK, font);
+    let tod_cb = add_control(hwnd, hinstance, w!("COMBOBOX"), w!(""), combo_style, none_ex, s(226), s(152), s(166), s(260), ID_TOD_COMBO, font);
+    for (_, lbl) in TOD_PRESETS {
+        let ws = HSTRING::from(lbl);
+        unsafe {
+            let _ = SendMessageW(tod_cb, CB_ADDSTRING, None, Some(LPARAM(ws.as_ptr() as isize)));
+        }
+    }
+    add_control(hwnd, hinstance, w!("STATIC"), w!(""), Default::default(), none_ex, s(402), s(156), s(130), s(20), ID_TOD_LABEL, font);
+
     // Group 2: Pane Layout (Interactive Drag Preview)
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("Pane Layout (Drag boxes to reposition live)"), group_style, none_ex, s(14), s(168), s(532), s(252), 0, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("Pane Layout (Drag boxes to reposition live)"), group_style, none_ex, s(14), s(202), s(532), s(252), 0, font);
 
     let preview_hwnd = unsafe {
         CreateWindowExW(
@@ -712,7 +793,7 @@ fn build_controls(
             w!(""),
             WS_CHILD | WS_VISIBLE | WS_BORDER,
             s(28),
-            s(194),
+            s(228),
             s(320),
             s(180),
             Some(hwnd),
@@ -730,55 +811,55 @@ fn build_controls(
     }
 
     // Right column controls for Ticker & Media
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("Show Ticker"), chk_style, none_ex, s(364), s(192), s(106), s(20), ID_SHOW_TICKER, font);
-    let ts_cb = add_control(hwnd, hinstance, w!("COMBOBOX"), w!(""), combo_style, none_ex, s(472), s(190), s(60), s(120), ID_TICKER_SCALE, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("Show Ticker"), chk_style, none_ex, s(364), s(226), s(106), s(20), ID_SHOW_TICKER, font);
+    let ts_cb = add_control(hwnd, hinstance, w!("COMBOBOX"), w!(""), combo_style, none_ex, s(472), s(224), s(60), s(120), ID_TICKER_SCALE, font);
     for lbl in ["Auto", "1x", "2x", "3x"] {
         let ws = HSTRING::from(lbl);
         unsafe {
             let _ = SendMessageW(ts_cb, CB_ADDSTRING, None, Some(LPARAM(ws.as_ptr() as isize)));
         }
     }
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("TL"), btn_style, none_ex, s(364), s(220), s(38), s(24), ID_T_TL, font);
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("TR"), btn_style, none_ex, s(406), s(220), s(38), s(24), ID_T_TR, font);
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("BL"), btn_style, none_ex, s(448), s(220), s(38), s(24), ID_T_BL, font);
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("BR"), btn_style, none_ex, s(490), s(220), s(38), s(24), ID_T_BR, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("TL"), btn_style, none_ex, s(364), s(254), s(38), s(24), ID_T_TL, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("TR"), btn_style, none_ex, s(406), s(254), s(38), s(24), ID_T_TR, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("BL"), btn_style, none_ex, s(448), s(254), s(38), s(24), ID_T_BL, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("BR"), btn_style, none_ex, s(490), s(254), s(38), s(24), ID_T_BR, font);
 
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("Show Media"), chk_style, none_ex, s(364), s(266), s(106), s(20), ID_SHOW_MEDIA, font);
-    let ms_cb = add_control(hwnd, hinstance, w!("COMBOBOX"), w!(""), combo_style, none_ex, s(472), s(264), s(60), s(120), ID_MEDIA_SCALE, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("Show Media"), chk_style, none_ex, s(364), s(300), s(106), s(20), ID_SHOW_MEDIA, font);
+    let ms_cb = add_control(hwnd, hinstance, w!("COMBOBOX"), w!(""), combo_style, none_ex, s(472), s(298), s(60), s(120), ID_MEDIA_SCALE, font);
     for lbl in ["Auto", "1x", "2x", "3x"] {
         let ws = HSTRING::from(lbl);
         unsafe {
             let _ = SendMessageW(ms_cb, CB_ADDSTRING, None, Some(LPARAM(ws.as_ptr() as isize)));
         }
     }
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("Show 64x64 album art"), chk_style, none_ex, s(364), s(294), s(166), s(20), ID_SHOW_ART, font);
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("TL"), btn_style, none_ex, s(364), s(320), s(38), s(24), ID_M_TL, font);
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("TR"), btn_style, none_ex, s(406), s(320), s(38), s(24), ID_M_TR, font);
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("BL"), btn_style, none_ex, s(448), s(320), s(38), s(24), ID_M_BL, font);
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("BR"), btn_style, none_ex, s(490), s(320), s(38), s(24), ID_M_BR, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("Show 64x64 album art"), chk_style, none_ex, s(364), s(328), s(166), s(20), ID_SHOW_ART, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("TL"), btn_style, none_ex, s(364), s(354), s(38), s(24), ID_M_TL, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("TR"), btn_style, none_ex, s(406), s(354), s(38), s(24), ID_M_TR, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("BL"), btn_style, none_ex, s(448), s(354), s(38), s(24), ID_M_BL, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("BR"), btn_style, none_ex, s(490), s(354), s(38), s(24), ID_M_BR, font);
 
-    add_control(hwnd, hinstance, w!("STATIC"), w!("Tip: Drag TICKER or MEDIA inside the preview."), Default::default(), none_ex, s(28), s(385), s(320), s(20), 0, font);
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("Reset Layout"), btn_style, none_ex, s(364), s(380), s(164), s(26), ID_RESET_LAYOUT, font);
+    add_control(hwnd, hinstance, w!("STATIC"), w!("Tip: Drag TICKER or MEDIA inside the preview."), Default::default(), none_ex, s(28), s(419), s(320), s(20), 0, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("Reset Layout"), btn_style, none_ex, s(364), s(414), s(164), s(26), ID_RESET_LAYOUT, font);
 
     // Group 3: Market Ticker
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("Market Ticker"), group_style, none_ex, s(14), s(430), s(532), s(132), 0, font);
-    add_control(hwnd, hinstance, w!("STATIC"), w!("REST URL:"), Default::default(), none_ex, s(28), s(458), s(74), s(20), 0, font);
-    add_control(hwnd, hinstance, w!("EDIT"), w!(""), edit_style, WS_EX_CLIENTEDGE, s(106), s(454), s(424), s(24), ID_TICKER_URL, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("Market Ticker"), group_style, none_ex, s(14), s(464), s(532), s(132), 0, font);
+    add_control(hwnd, hinstance, w!("STATIC"), w!("REST URL:"), Default::default(), none_ex, s(28), s(492), s(74), s(20), 0, font);
+    add_control(hwnd, hinstance, w!("EDIT"), w!(""), edit_style, WS_EX_CLIENTEDGE, s(106), s(488), s(424), s(24), ID_TICKER_URL, font);
 
-    add_control(hwnd, hinstance, w!("STATIC"), w!("Symbols:"), Default::default(), none_ex, s(28), s(492), s(74), s(20), 0, font);
-    add_control(hwnd, hinstance, w!("EDIT"), w!(""), edit_style, WS_EX_CLIENTEDGE, s(106), s(488), s(210), s(24), ID_TICKER_SYMBOLS, font);
-    add_control(hwnd, hinstance, w!("STATIC"), w!("Interval (10-300):"), Default::default(), none_ex, s(322), s(492), s(112), s(20), 0, font);
-    add_control(hwnd, hinstance, w!("EDIT"), w!(""), num_edit_style, WS_EX_CLIENTEDGE, s(436), s(488), s(94), s(24), ID_TICKER_INTERVAL, font);
+    add_control(hwnd, hinstance, w!("STATIC"), w!("Symbols:"), Default::default(), none_ex, s(28), s(526), s(74), s(20), 0, font);
+    add_control(hwnd, hinstance, w!("EDIT"), w!(""), edit_style, WS_EX_CLIENTEDGE, s(106), s(522), s(210), s(24), ID_TICKER_SYMBOLS, font);
+    add_control(hwnd, hinstance, w!("STATIC"), w!("Interval (10-300):"), Default::default(), none_ex, s(322), s(526), s(112), s(20), 0, font);
+    add_control(hwnd, hinstance, w!("EDIT"), w!(""), num_edit_style, WS_EX_CLIENTEDGE, s(436), s(522), s(94), s(24), ID_TICKER_INTERVAL, font);
 
-    add_control(hwnd, hinstance, w!("STATIC"), w!("Blank URL = MOCK. Supports Yahoo Finance, CoinGecko && JSON."), Default::default(), none_ex, s(28), s(527), s(386), s(20), 0, font);
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("Apply Ticker"), btn_style, none_ex, s(418), s(522), s(112), s(26), ID_APPLY_TICKER, font);
+    add_control(hwnd, hinstance, w!("STATIC"), w!("Blank URL = MOCK. Supports Yahoo Finance, CoinGecko && JSON."), Default::default(), none_ex, s(28), s(561), s(386), s(20), 0, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("Apply Ticker"), btn_style, none_ex, s(418), s(556), s(112), s(26), ID_APPLY_TICKER, font);
 
     // Footer status + action buttons
-    add_control(hwnd, hinstance, w!("STATIC"), w!(""), Default::default(), none_ex, s(16), s(576), s(260), s(28), ID_STATUS_LABEL, font);
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("Reset All"), btn_style, none_ex, s(278), s(576), s(76), s(28), ID_RESET_ALL, font);
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("Save"), btn_style, none_ex, s(360), s(576), s(64), s(28), ID_SAVE_BTN, font);
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("Close"), btn_style, none_ex, s(430), s(576), s(56), s(28), ID_CLOSE_BTN, font);
-    add_control(hwnd, hinstance, w!("BUTTON"), w!("Exit"), btn_style, none_ex, s(492), s(576), s(54), s(28), ID_EXIT_BTN, font);
+    add_control(hwnd, hinstance, w!("STATIC"), w!(""), Default::default(), none_ex, s(16), s(610), s(260), s(28), ID_STATUS_LABEL, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("Reset All"), btn_style, none_ex, s(278), s(610), s(76), s(28), ID_RESET_ALL, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("Save"), btn_style, none_ex, s(360), s(610), s(64), s(28), ID_SAVE_BTN, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("Close"), btn_style, none_ex, s(430), s(610), s(56), s(28), ID_CLOSE_BTN, font);
+    add_control(hwnd, hinstance, w!("BUTTON"), w!("Exit"), btn_style, none_ex, s(492), s(610), s(54), s(28), ID_EXIT_BTN, font);
 
     preview_hwnd
 }
@@ -885,13 +966,14 @@ unsafe extern "system" fn settings_wnd_proc(
                         let sel = send_child_msg(hwnd, ID_SCENE_COMBO, CB_GETCURSEL, WPARAM(0), LPARAM(0));
                         if sel >= 0 {
                             let idx = sel as usize;
-                            if idx < BUILTIN_PRESETS.len() {
-                                state.draft.scene = BUILTIN_PRESETS[idx];
+                            let builtin_count = state.leading_builtins().len();
+                            if idx < builtin_count {
+                                state.draft.scene = state.leading_builtins()[idx];
                                 state.refresh_controls_from_draft();
                                 state.commit(FLAG_REBUILD_BG);
                                 state.set_status(&format!("Scene: {}", state.draft.scene.display_name()));
                             } else if let Some(path) =
-                                state.scene_image_paths.get(idx - BUILTIN_PRESETS.len()).cloned()
+                                state.scene_image_paths.get(idx - builtin_count).cloned()
                             {
                                 let label = image_display_label(&path);
                                 state.draft.add_custom_image(&path);
@@ -976,6 +1058,32 @@ unsafe extern "system" fn settings_wnd_proc(
                         } else {
                             "Cycle mode: Standard (crisp retro steps)."
                         });
+                    }
+                    (ID_TOD_CHECK, BN_CLICKED_CODE) => {
+                        state.draft.time_of_day = get_checkbox(hwnd, ID_TOD_CHECK);
+                        if !state.draft.time_of_day {
+                            state.draft.time_override_secs = None;
+                            send_child_msg(hwnd, ID_TOD_COMBO, CB_SETCURSEL, WPARAM(0), LPARAM(0));
+                        }
+                        if let Some(cb) = get_child(hwnd, ID_TOD_COMBO) {
+                            let _ = EnableWindow(cb, state.draft.time_of_day);
+                        }
+                        state.refresh_tod_label();
+                        state.commit(FLAG_REFRESH_TIMER);
+                        state.set_status(if state.draft.time_of_day {
+                            "Time-of-day color linking enabled."
+                        } else {
+                            "Time-of-day color linking disabled."
+                        });
+                    }
+                    (ID_TOD_COMBO, CBN_SELCHANGE) => {
+                        let sel = send_child_msg(hwnd, ID_TOD_COMBO, CB_GETCURSEL, WPARAM(0), LPARAM(0));
+                        if let Some(&(override_secs, label)) = TOD_PRESETS.get(sel as usize) {
+                            state.draft.time_override_secs = override_secs;
+                            state.refresh_tod_label();
+                            state.commit(FLAG_REFRESH_TIMER);
+                            state.set_status(&format!("Time of day: {label}"));
+                        }
                     }
                     (ID_SHOW_TICKER, BN_CLICKED_CODE) => {
                         state.draft.show_ticker = get_checkbox(hwnd, ID_SHOW_TICKER);
@@ -1153,11 +1261,21 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
                 LRESULT(0)
             }
+            WM_TIMER => {
+                if wparam.0 == TIMER_TOD_CLOCK_ID && !state_ptr.is_null() {
+                    let state = &*state_ptr;
+                    if state.draft.time_of_day && state.draft.time_override_secs.is_none() {
+                        state.refresh_tod_label();
+                    }
+                }
+                LRESULT(0)
+            }
             WM_CLOSE => {
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
             WM_NCDESTROY => {
+                let _ = KillTimer(Some(hwnd), TIMER_TOD_CLOCK_ID);
                 SETTINGS_HWND.store(0, Ordering::Relaxed);
                 if !state_ptr.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);

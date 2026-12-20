@@ -401,7 +401,7 @@ fn parse_quotes_json(json: &Value, symbols: &[String]) -> Vec<Quote> {
 }
 
 #[cfg(windows)]
-fn local_hhmm() -> String {
+pub fn local_time_hms() -> Option<(u32, u32, u32, u32)> {
     #[repr(C)]
     #[derive(Default)]
     struct SystemTimeWin {
@@ -422,30 +422,59 @@ fn local_hhmm() -> String {
         GetLocalTime(&mut st);
     }
     if st.w_year > 0 {
-        format!("{:02}:{:02}", st.w_hour, st.w_minute)
+        Some((
+            st.w_hour as u32,
+            st.w_minute as u32,
+            st.w_second as u32,
+            st.w_milliseconds as u32,
+        ))
     } else {
-        utc_hhmm()
+        None
     }
 }
 
 #[cfg(unix)]
-fn local_hhmm() -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as libc::time_t)
-        .unwrap_or(0);
+pub fn local_time_hms() -> Option<(u32, u32, u32, u32)> {
+    let dur = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    let now = dur.as_secs() as libc::time_t;
+    let millis = dur.subsec_millis();
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let ok = unsafe { !libc::localtime_r(&now, &mut tm).is_null() };
     if ok {
-        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+        Some((
+            tm.tm_hour.clamp(0, 23) as u32,
+            tm.tm_min.clamp(0, 59) as u32,
+            tm.tm_sec.clamp(0, 59) as u32,
+            millis,
+        ))
     } else {
-        utc_hhmm()
+        None
     }
 }
 
 #[cfg(not(any(windows, unix)))]
+pub fn local_time_hms() -> Option<(u32, u32, u32, u32)> {
+    None
+}
+
+/// Returns local seconds since midnight in `[0.0, 86400.0)` for time-of-day palette linking.
+pub fn local_secs_since_midnight() -> f32 {
+    if let Some((h, m, s, ms)) = local_time_hms() {
+        (h * 3600 + m * 60 + s) as f32 + ms as f32 / 1000.0
+    } else {
+        let dur = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        (dur.as_secs() % 86_400) as f32 + dur.subsec_millis() as f32 / 1000.0
+    }
+}
+
 fn local_hhmm() -> String {
-    utc_hhmm()
+    if let Some((h, m, _, _)) = local_time_hms() {
+        format!("{:02}:{:02}", h, m)
+    } else {
+        utc_hhmm()
+    }
 }
 
 fn utc_hhmm() -> String {

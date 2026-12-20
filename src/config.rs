@@ -79,6 +79,9 @@ pub struct AppConfig {
     pub fps: u32,
     pub cycle_speed: f32,
     pub blend_shift: bool,
+    pub time_of_day: bool,
+    /// Optional preview override in seconds since midnight (transient, not saved to disk).
+    pub time_override_secs: Option<u32>,
     pub paused: bool,
     pub monitor_index: usize,
     pub show_ticker: bool,
@@ -112,6 +115,8 @@ impl Default for AppConfig {
             fps: 10,
             cycle_speed: 1.0,
             blend_shift: true,
+            time_of_day: true,
+            time_override_secs: None,
             paused: false,
             monitor_index: 0,
             show_ticker: true,
@@ -134,6 +139,9 @@ impl AppConfig {
     pub fn sanitize(&mut self) {
         self.fps = self.fps.clamp(4, 15);
         self.cycle_speed = clamp_finite(self.cycle_speed, 0.2, 3.0, 1.0);
+        if let Some(secs) = self.time_override_secs {
+            self.time_override_secs = Some(secs % 86_400);
+        }
         self.ticker_x_pct = clamp_finite(self.ticker_x_pct, 0.0, 1.0, 1.0);
         self.ticker_y_pct = clamp_finite(self.ticker_y_pct, 0.0, 1.0, 0.0);
         self.media_x_pct = clamp_finite(self.media_x_pct, 0.0, 1.0, 0.0);
@@ -260,6 +268,9 @@ impl AppConfig {
         if let Some(b) = v.get("blend_shift").and_then(|x| x.as_bool()) {
             cfg.blend_shift = b;
         }
+        if let Some(b) = v.get("time_of_day").and_then(|x| x.as_bool()) {
+            cfg.time_of_day = b;
+        }
         if let Some(b) = v.get("paused").and_then(|x| x.as_bool()) {
             cfg.paused = b;
         }
@@ -329,6 +340,7 @@ impl AppConfig {
             "fps": clean.fps,
             "cycle_speed": clean.cycle_speed,
             "blend_shift": clean.blend_shift,
+            "time_of_day": clean.time_of_day,
             "paused": clean.paused,
             "monitor_index": clean.monitor_index,
             "show_ticker": clean.show_ticker,
@@ -433,6 +445,18 @@ pub fn parse_symbols(raw: &str) -> Vec<String> {
     }
 }
 
+pub fn parse_time_of_day(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let (h_str, m_str) = trimmed.split_once(':')?;
+    let h: u32 = h_str.trim().parse().ok()?;
+    let m: u32 = m_str.trim().parse().ok()?;
+    if h < 24 && m < 60 {
+        Some(h * 3600 + m * 60)
+    } else {
+        None
+    }
+}
+
 pub fn sanitize_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 {
@@ -506,5 +530,15 @@ mod tests {
         assert_eq!(sanitize_url("http://localhost:8080/q"), "http://localhost:8080/q");
         assert!(sanitize_url("javascript:alert(1)").is_empty());
         assert!(sanitize_url("https://bad.com/\nfoo").is_empty());
+    }
+
+    #[test]
+    fn parse_time_of_day_validates_hhmm() {
+        assert_eq!(parse_time_of_day("00:00"), Some(0));
+        assert_eq!(parse_time_of_day("06:30"), Some(6 * 3600 + 30 * 60));
+        assert_eq!(parse_time_of_day("23:59"), Some(23 * 3600 + 59 * 60));
+        assert_eq!(parse_time_of_day("24:00"), None);
+        assert_eq!(parse_time_of_day("12:60"), None);
+        assert_eq!(parse_time_of_day("noon"), None);
     }
 }
