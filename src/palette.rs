@@ -1531,6 +1531,46 @@ pub fn build_background(
     (generate_scene(preset, width, height, stride), None, None)
 }
 
+#[derive(serde::Deserialize)]
+struct JsonCycle {
+    #[serde(default)]
+    low: usize,
+    #[serde(default)]
+    high: usize,
+    #[serde(default)]
+    rate: f32,
+    #[serde(default)]
+    reverse: i32,
+}
+
+#[derive(serde::Deserialize)]
+struct JsonPalette {
+    #[serde(default)]
+    colors: Vec<[u8; 3]>,
+}
+
+#[derive(serde::Deserialize)]
+struct JsonBase {
+    width: usize,
+    height: usize,
+    colors: Vec<[u8; 3]>,
+    #[serde(default)]
+    cycles: Vec<JsonCycle>,
+    pixels: Vec<u8>,
+}
+
+#[derive(serde::Deserialize)]
+struct JsonSceneWrapper {
+    base: Option<JsonBase>,
+    #[serde(default)]
+    palettes: Option<std::collections::HashMap<String, JsonPalette>>,
+    #[serde(default)]
+    timeline: Option<std::collections::HashMap<String, String>>,
+    // Flattened fields when the file is a single-snapshot Canvas Cycle JSON without `base`.
+    #[serde(flatten)]
+    direct: Option<JsonBase>,
+}
+
 /// Loads an EffectGames / Mark Ferrari Canvas Cycle JSON file:
 /// `{ "width": W, "height": H, "colors": [[r,g,b],...], "cycles": [{"low":L,"high":H,"rate":R,"reverse":0|2}], "pixels": [...] }`
 /// Cover-fits using nearest-neighbor so classic pixel-art stays razor-sharp,
@@ -1543,37 +1583,26 @@ fn load_canvas_cycle_json(
 ) -> Result<(Vec<u8>, CustomPaletteData), String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("Read JSON failed: {e}"))?;
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    let v: serde_json::Value =
+    let doc: JsonSceneWrapper =
         serde_json::from_str(raw).map_err(|e| format!("Invalid Canvas Cycle JSON: {e}"))?;
-    let base_v = v.get("base").unwrap_or(&v);
+    let base = doc
+        .base
+        .or(doc.direct)
+        .ok_or("Missing base/scene fields in JSON")?;
 
-    let src_w = base_v
-        .get("width")
-        .and_then(|x| x.as_u64())
-        .ok_or("Missing width in JSON")? as usize;
-    let src_h = base_v
-        .get("height")
-        .and_then(|x| x.as_u64())
-        .ok_or("Missing height in JSON")? as usize;
+    let src_w = base.width;
+    let src_h = base.height;
     if src_w == 0 || src_h == 0 {
         return Err("Invalid zero dimensions in JSON".into());
     }
 
-    let colors_arr = base_v
-        .get("colors")
-        .and_then(|x| x.as_array())
-        .ok_or("Missing colors array in JSON")?;
     let mut full_pal = [RgbQuadRaw { r: 0, g: 0, b: 0 }; 256];
-    for (i, entry) in colors_arr.iter().take(256).enumerate() {
-        if let Some(rgb) = entry.as_array()
-            && rgb.len() >= 3
-        {
-            full_pal[i] = RgbQuadRaw {
-                r: rgb[0].as_u64().unwrap_or(0).min(255) as u8,
-                g: rgb[1].as_u64().unwrap_or(0).min(255) as u8,
-                b: rgb[2].as_u64().unwrap_or(0).min(255) as u8,
-            };
-        }
+    for (i, rgb) in base.colors.iter().take(256).enumerate() {
+        full_pal[i] = RgbQuadRaw {
+            r: rgb[0],
+            g: rgb[1],
+            b: rgb[2],
+        };
     }
 
     let mut colors = [RgbQuadRaw { r: 0, g: 0, b: 0 }; 240];
@@ -1601,11 +1630,7 @@ fn load_canvas_cycle_json(
         remap[i] = best_idx;
     }
 
-    let pixels_arr = base_v
-        .get("pixels")
-        .and_then(|x| x.as_array())
-        .ok_or("Missing pixels array in JSON")?;
-    if pixels_arr.len() < src_w * src_h {
+    if base.pixels.len() < src_w * src_h {
         return Err("pixels array shorter than width*height".into());
     }
 
@@ -1623,61 +1648,41 @@ fn load_canvas_cycle_json(
         let src_row = sy * src_w;
         for x in 0..out_w {
             let sx = ((x as f64 / scale + off_x) as usize).min(src_w - 1);
-            let idx_raw = pixels_arr[src_row + sx].as_u64().unwrap_or(0).min(255) as usize;
+            let idx_raw = base.pixels[src_row + sx] as usize;
             out[dst_row + x] = remap[idx_raw];
         }
     }
 
     let mut cycles = Vec::new();
-    if let Some(cyc_arr) = base_v.get("cycles").and_then(|x| x.as_array()) {
-        for c in cyc_arr {
-            let low = c.get("low").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-            let high = c.get("high").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-            let rate_raw = c.get("rate").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-            let reverse = c.get("reverse").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
-            if rate_raw > 0.0 && high > low && high < 240 {
-                // Store raw Canvas Cycle rate directly (divided by 280.0 in apply_phase).
-                cycles.push(CycleRange {
-                    low,
-                    high,
-                    rate: rate_raw.clamp(1.0, 20_000.0),
-                    reverse,
-                });
-            }
+    for c in base.cycles {
+        if c.rate > 0.0 && c.high > c.low && c.high < 240 {
+            // Store raw Canvas Cycle rate directly (divided by 280.0 in apply_phase).
+            cycles.push(CycleRange {
+                low: c.low,
+                high: c.high,
+                rate: c.rate.clamp(1.0, 20_000.0),
+                reverse: c.reverse,
+            });
         }
     }
 
     // Optional Living Worlds multi-palette timeline: `palettes` + `timeline`.
     let mut timeline = Vec::new();
-    if let (Some(pal_map), Some(tl_map)) = (
-        v.get("palettes").and_then(|x| x.as_object()),
-        v.get("timeline").and_then(|x| x.as_object()),
-    ) {
-        for (offset_str, pal_key_v) in tl_map {
+    if let (Some(pal_map), Some(tl_map)) = (doc.palettes, doc.timeline) {
+        for (offset_str, pal_key) in tl_map {
             let Ok(offset_raw) = offset_str.trim().parse::<f32>() else {
                 continue;
             };
-            let Some(pal_key) = pal_key_v.as_str() else {
-                continue;
-            };
-            let Some(pal_colors_arr) = pal_map
-                .get(pal_key)
-                .and_then(|p| p.get("colors"))
-                .and_then(|c| c.as_array())
-            else {
+            let Some(pal) = pal_map.get(&pal_key) else {
                 continue;
             };
             let mut kf_colors = [RgbQuadRaw { r: 0, g: 0, b: 0 }; 240];
-            for (i, entry) in pal_colors_arr.iter().take(240).enumerate() {
-                if let Some(rgb) = entry.as_array()
-                    && rgb.len() >= 3
-                {
-                    kf_colors[i] = RgbQuadRaw {
-                        r: rgb[0].as_u64().unwrap_or(0).min(255) as u8,
-                        g: rgb[1].as_u64().unwrap_or(0).min(255) as u8,
-                        b: rgb[2].as_u64().unwrap_or(0).min(255) as u8,
-                    };
-                }
+            for (i, rgb) in pal.colors.iter().take(240).enumerate() {
+                kf_colors[i] = RgbQuadRaw {
+                    r: rgb[0],
+                    g: rgb[1],
+                    b: rgb[2],
+                };
             }
             timeline.push(TimelineKeyframe {
                 offset_secs: offset_raw.rem_euclid(SECS_PER_DAY),
